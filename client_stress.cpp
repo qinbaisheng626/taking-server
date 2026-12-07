@@ -2,10 +2,11 @@
 // 配套 thread_per.cpp（每连接一线程回显服务器）使用
 //
 // 编译: g++ client_stress.cpp -o cs -std=c++11 -lpthread
-// 用法: ./cs <客户端数量> [服务器IP] [端口] [持续秒数] [服务端PID]
+// 用法: ./cs [-f] <客户端数量> [服务器IP] [端口] [持续秒数] [服务端PID]
+//   -f  启用 4字节大端长度 + payload 的分帧协议（用于非阻塞/IO多路复用版本）
 // 示例:
-//   ./cs 50 127.0.0.1 8080 30
-//   ./cs 100 127.0.0.1 8080 30 12345   # 额外监控服务端 PID=12345 的资源
+//   ./cs 50 127.0.0.1 8080 30                  # 原始回显（阶段一）
+//   ./cs -f 100 127.0.0.1 8081 30 12345        # 分帧回显 + 监控服务端
 //
 // 监控输出包括：
 //   1. 系统整体：loadavg、内存总量/可用量
@@ -20,14 +21,17 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -39,11 +43,14 @@ struct Config {
     int port = 8080;
     int duration = 30;
     int serverPid = 0;  // 0 表示不监控服务端进程
+    bool framed = false;  // true: 4字节长度前缀 + payload
 };
 
 static std::atomic<int> g_ok{0};    // 成功回显次数
 static std::atomic<int> g_fail{0};  // 失败次数
 static std::atomic<bool> g_stop{false};
+static std::mutex g_mu;
+static std::vector<double> g_latencies;  // 每次成功回显的耗时(ms)
 
 // ---------- /proc 资源读取工具 ----------
 
@@ -181,14 +188,42 @@ static void clientWorker(int id, const Config& cfg) {
     int seq = 0;
     while (!g_stop && std::chrono::steady_clock::now() < deadline) {
         std::string msg = "ping-" + std::to_string(id) + "-" + std::to_string(seq++);
-        if (!sendExact(fd, msg.data(), msg.size())) {
+
+        // 原始模式直接发 payload；分帧模式前面加 4 字节大端长度
+        std::string wire = msg;
+        if (cfg.framed) {
+            uint32_t len = htonl((uint32_t)msg.size());
+            wire.assign((const char*)&len, 4);
+            wire += msg;
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        if (!sendExact(fd, wire.data(), wire.size())) {
             g_fail++;
             break;
         }
-        std::string echo(msg.size(), '\0');
-        if (!recvExact(fd, &echo[0], echo.size()) || echo != msg) {
-            g_fail++;
-            break;
+
+        std::string echo;
+        if (cfg.framed) {
+            char hdr[4];
+            if (!recvExact(fd, hdr, 4)) { g_fail++; break; }
+            uint32_t len;
+            memcpy(&len, hdr, 4);
+            len = ntohl(len);
+            if (len > 65536) { g_fail++; break; }
+            echo.resize(len);
+            if (len > 0 && !recvExact(fd, &echo[0], len)) { g_fail++; break; }
+        } else {
+            echo.resize(msg.size());
+            if (!recvExact(fd, &echo[0], echo.size())) { g_fail++; break; }
+        }
+        if (echo != msg) { g_fail++; break; }
+
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_latencies.push_back(us / 1000.0);
         }
         g_ok++;
         sleepChunked(std::chrono::steady_clock::now() + std::chrono::seconds(1));
@@ -246,19 +281,25 @@ static void monitor(const Config& cfg) {
 
 int main(int argc, char* argv[]) {
     Config cfg;
-    if (argc > 1) cfg.nclients = atoi(argv[1]);
-    if (argc > 2) cfg.ip = argv[2];
-    if (argc > 3) cfg.port = atoi(argv[3]);
-    if (argc > 4) cfg.duration = atoi(argv[4]);
-    if (argc > 5) cfg.serverPid = atoi(argv[5]);
+    int idx = 1;
+    if (idx < argc && strcmp(argv[idx], "-f") == 0) {
+        cfg.framed = true;
+        ++idx;
+    }
+    if (idx < argc) cfg.nclients = atoi(argv[idx++]);
+    if (idx < argc) cfg.ip = argv[idx++];
+    if (idx < argc) cfg.port = atoi(argv[idx++]);
+    if (idx < argc) cfg.duration = atoi(argv[idx++]);
+    if (idx < argc) cfg.serverPid = atoi(argv[idx++]);
 
     if (cfg.nclients <= 0 || cfg.duration <= 0) {
-        fprintf(stderr, "用法: %s <客户端数量> [IP] [端口] [持续秒数] [服务端PID]\n", argv[0]);
+        fprintf(stderr, "用法: %s [-f] <客户端数量> [IP] [端口] [持续秒数] [服务端PID]\n", argv[0]);
         return 1;
     }
 
-    printf("启动 %d 个客户端 -> %s:%d，持续 %d 秒%s\n",
+    printf("启动 %d 个客户端 -> %s:%d，持续 %d 秒%s%s\n",
            cfg.nclients, cfg.ip.c_str(), cfg.port, cfg.duration,
+           cfg.framed ? "（分帧协议）" : "（原始回显）",
            cfg.serverPid > 0 ? "（同时监控服务端资源）" : "");
 
     std::vector<std::thread> clients;
@@ -280,5 +321,15 @@ int main(int argc, char* argv[]) {
     printf("\n========== 测试结束 ==========\n");
     printf("耗时 %.2f 秒, 回显成功 %d 次, 失败 %d 次\n",
            elapsed, g_ok.load(), g_fail.load());
+    if (!g_latencies.empty()) {
+        std::sort(g_latencies.begin(), g_latencies.end());
+        double sum = 0;
+        for (double v : g_latencies) sum += v;
+        size_t n = g_latencies.size();
+        printf("延迟(ms): min %.3f, avg %.3f, p50 %.3f, p99 %.3f, max %.3f\n",
+               g_latencies.front(), sum / n,
+               g_latencies[n * 50 / 100], g_latencies[n * 99 / 100],
+               g_latencies.back());
+    }
     return 0;
 }
