@@ -2,11 +2,13 @@
 // 配套 thread_per.cpp（每连接一线程回显服务器）使用
 //
 // 编译: g++ client_stress.cpp -o cs -std=c++11 -lpthread
-// 用法: ./cs [-f] <客户端数量> [服务器IP] [端口] [持续秒数] [服务端PID]
+// 用法: ./cs [-f] [-b] <客户端数量> [服务器IP] [端口] [持续秒数] [服务端PID]
 //   -f  启用 4字节大端长度 + payload 的分帧协议（用于非阻塞/IO多路复用版本）
+//   -b  全速压测模式：取消每秒间歇，持续发请求，输出 QPS（用于测吞吐上限）
 // 示例:
 //   ./cs 50 127.0.0.1 8080 30                  # 原始回显（阶段一）
 //   ./cs -f 100 127.0.0.1 8081 30 12345        # 分帧回显 + 监控服务端
+//   ./cs -f -b 100 127.0.0.1 8082 5 12345      # 全速压测 + QPS
 //
 // 监控输出包括：
 //   1. 系统整体：loadavg、内存总量/可用量
@@ -44,6 +46,7 @@ struct Config {
     int duration = 30;
     int serverPid = 0;  // 0 表示不监控服务端进程
     bool framed = false;  // true: 4字节长度前缀 + payload
+    bool benchmark = false;  // true: 全速压测，取消每秒间歇
 };
 
 static std::atomic<int> g_ok{0};    // 成功回显次数
@@ -226,7 +229,8 @@ static void clientWorker(int id, const Config& cfg) {
             g_latencies.push_back(us / 1000.0);
         }
         g_ok++;
-        sleepChunked(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        if (!cfg.benchmark)
+            sleepChunked(std::chrono::steady_clock::now() + std::chrono::seconds(1));
     }
     close(fd);
 }
@@ -286,6 +290,10 @@ int main(int argc, char* argv[]) {
         cfg.framed = true;
         ++idx;
     }
+    if (idx < argc && strcmp(argv[idx], "-b") == 0) {
+        cfg.benchmark = true;
+        ++idx;
+    }
     if (idx < argc) cfg.nclients = atoi(argv[idx++]);
     if (idx < argc) cfg.ip = argv[idx++];
     if (idx < argc) cfg.port = atoi(argv[idx++]);
@@ -293,13 +301,14 @@ int main(int argc, char* argv[]) {
     if (idx < argc) cfg.serverPid = atoi(argv[idx++]);
 
     if (cfg.nclients <= 0 || cfg.duration <= 0) {
-        fprintf(stderr, "用法: %s [-f] <客户端数量> [IP] [端口] [持续秒数] [服务端PID]\n", argv[0]);
+        fprintf(stderr, "用法: %s [-f] [-b] <客户端数量> [IP] [端口] [持续秒数] [服务端PID]\n", argv[0]);
         return 1;
     }
 
-    printf("启动 %d 个客户端 -> %s:%d，持续 %d 秒%s%s\n",
+    printf("启动 %d 个客户端 -> %s:%d，持续 %d 秒%s%s%s\n",
            cfg.nclients, cfg.ip.c_str(), cfg.port, cfg.duration,
            cfg.framed ? "（分帧协议）" : "（原始回显）",
+           cfg.benchmark ? "（全速压测）" : "",
            cfg.serverPid > 0 ? "（同时监控服务端资源）" : "");
 
     std::vector<std::thread> clients;
@@ -321,6 +330,8 @@ int main(int argc, char* argv[]) {
     printf("\n========== 测试结束 ==========\n");
     printf("耗时 %.2f 秒, 回显成功 %d 次, 失败 %d 次\n",
            elapsed, g_ok.load(), g_fail.load());
+    if (cfg.benchmark)
+        printf("QPS %.0f\n", g_ok.load() / elapsed);
     if (!g_latencies.empty()) {
         std::sort(g_latencies.begin(), g_latencies.end());
         double sum = 0;
