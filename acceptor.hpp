@@ -79,3 +79,19 @@ private:
     std::unique_ptr<Channel> listenChannel_;
     NewConnectionCallback newConnectionCallback_;
 };
+
+// 非阻塞 listen fd 一次事件可能对应多个待建连接，必须循环 accept 到
+// EAGAIN 为止，否则残留连接要等下一轮事件（LT 下会反复通知）才被处理。
+inline void Acceptor::handleRead() {
+    loop_->assertInLoopThread();
+    while (true) {
+        int connFd = ::accept4(listenFd_, nullptr, nullptr,
+                               SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (connFd >= 0) {
+            if (newConnectionCallback_) newConnectionCallback_(connFd);
+            continue;
+        }
+        if (errno == EINTR) continue;
+        break;  // EAGAIN：本轮建连已收完
+    }
+}
