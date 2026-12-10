@@ -207,6 +207,30 @@ Channel 把「fd + 关注事件 + 就绪事件 + 读写/关闭/错误回调」�
 
 **TcpConnection 是连接的状态本体，Channel 是它的事件入口**：Channel 只喊「读就绪了」，真正干活的是 `TcpConnection::handleRead`——收数据、攒缓冲、解帧、调业务。它比阶段三的 `Conn` 多了两样东西：**行为**（收发解帧都在自己身上）和**生命周期**（回调开头 `auto self = shared_from_this()`，即使连接刚从表里删除，正在执行的回调也不会让对象半路析构）。
 
+### 6. eventfd：把跨线程投递变成一种就绪事件
+
+**要解决的问题**：`EventLoop::loop()` 阻塞在 `epoll_wait(-1)`，没有 fd 就绪就一直睡。但别的线程需要把任务递进来——比如主线程 accept 出新 fd，要在某个 IO 线程里创建连接对象，而那个 IO 线程正睡着。若用条件变量，事件循环就得同时等 epoll 和条件变量两套机制，既复杂又容易漏事件。
+
+**解法**：把「唤醒」本身也变成一个 fd 事件。
+
+1. 构造 EventLoop 时创建 eventfd（`eventloop.hpp:36`），包装成 `wakeupChannel_` 并注册进自己的 Poller（`:37-41`）。
+2. 别的线程调 `queueInLoop` 投递任务：入队后 `wakeup()` 往 eventfd 写 8 字节（`:79-85`、`:116-120`），它立刻变为可读。
+3. `epoll_wait` 被唤醒返回，Poller 按正常流程发现 wakeupChannel 就绪，`handleWakeup()` 把 eventfd 读空（`:122-126`）。
+4. 循环末尾 `doPendingTasks()` 执行队列中的任务（`:128-136`）。
+
+**关键洞察**：跨线程任务和普通 fd 事件走**完全相同的路径**——都是 Channel 就绪 → `handleEvent()` → 回调。事件循环不需要为「别人递来的任务」写任何特殊分支，一句 `for (ch : activeChannels_) ch->handleEvent()` 通吃。这正是它能保持简单的原因。
+
+两个细节：
+
+- **`runInLoop` 双路径**（`:71-77`）：同线程直接执行，不入队不唤醒（最快路径）；跨线程才入队 + 唤醒。
+- **`doPendingTasks` 先 swap 再执行**（`:128-136`）：若持锁执行回调，回调里再调 `queueInLoop`（加同一把锁）会死锁；swap 出队列后锁外执行，既避免死锁又缩短临界区。
+
+`Stop()` 也依赖这个机制：设 `running_=false` 后写一下 eventfd，把阻塞的循环叫醒去检查标志（`:111-114`）。
+
+**为什么用 eventfd 而非 pipe**：eventfd 只有一个 fd、8 字节计数，pipe 要两个 fd 且要读空；eventfd 更轻量。
+
+**好处**：异步任务投递被统一成一种就绪事件，线程安全由「任务总在目标线程执行」保证——这是连接对象无需加锁的根源。阶段六的跨连接聊天（向目标连接所属 loop 投递发送任务）直接复用这套机制。
+
 ---
 
 ## 通用经验（跨阶段）
