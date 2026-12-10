@@ -11,8 +11,12 @@
 
 #pragma once
 
+#include <arpa/inet.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -106,4 +110,51 @@ inline void TcpConnection::handleClose() {
     loop_->assertInLoopThread();
     channel_->remove();
     if (closeCallback_) closeCallback_(shared_from_this());
+}
+
+// 读到 EAGAIN 为止；攒入 inBuf 后按 [4B len][cmd][seq][body] 解帧。
+// 半包则 break 等下次数据，粘包则循环拆出多条——沿用阶段三的解帧思路。
+inline void TcpConnection::handleRead() {
+    loop_->assertInLoopThread();
+    char buf[4096];
+
+    while (true) {
+        ssize_t n = recv(channel_->fd(), buf, sizeof(buf), 0);
+        if (n > 0) {
+            inBuf_.append(buf, static_cast<size_t>(n));
+            continue;
+        }
+        if (n == 0) {           // 对端关闭
+            handleClose();
+            return;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        handleClose();          // 真错误
+        return;
+    }
+
+    while (inBuf_.size() >= chatproto::kLenSize) {
+        uint32_t netLen = 0;
+        memcpy(&netLen, inBuf_.data(), chatproto::kLenSize);
+        uint32_t len = ntohl(netLen);
+
+        const uint32_t kMaxLen = chatproto::kCmdSize + chatproto::kSeqSize
+                               + chatproto::kMaxBodySize;
+        if (len == 0 || len > kMaxLen) {
+            handleClose();      // 非法长度，防御性关闭
+            return;
+        }
+        if (inBuf_.size() < chatproto::kLenSize + len) break;  // 半包：等下次
+
+        chatproto::Message msg;
+        if (!chatproto::decode(inBuf_.data() + chatproto::kLenSize, len, &msg)) {
+            handleClose();
+            return;
+        }
+        inBuf_.erase(0, chatproto::kLenSize + len);
+
+        // 业务只拿到完整消息，不必再处理字节流边界
+        if (messageCallback_) messageCallback_(shared_from_this(), msg);
+    }
 }
