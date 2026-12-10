@@ -309,7 +309,34 @@ static void monitor(const Config& cfg) {
     }
 }
 
+// 帮助信息集中在一处：-h 与参数错误时共用，避免两处各写一份而失同步
+static void printHelp(const char* prog) {
+    printf("用法: %s [-f|-c] [-b] <客户端数量> [服务器IP] [端口] [持续秒数] [服务端PID]\n", prog);
+    printf("\n开关:\n");
+    printf("  -f   legacy 分帧 [4B 长度][payload]，配阶段二 nbs / 阶段三 es\n");
+    printf("  -c   聊天协议 [4B 长度][2B cmd][4B seq][body]，配阶段四 rs\n");
+    printf("  -b   全速压测（取消每秒间歇，输出 QPS）\n");
+    printf("  -h   显示本帮助\n");
+    printf("\n位置参数（括号内为默认值）:\n");
+    printf("  客户端数量  (20)       并发连接数\n");
+    printf("  服务器IP    (127.0.0.1) 跨设备时填服务端局域网 IP\n");
+    printf("  端口        (8080)      需与服务端一致\n");
+    printf("  持续秒数    (30)        到时自动收尾\n");
+    printf("  服务端PID   (0=不监控)  仅同机压测有效，读 /proc 监控线程/RSS/CPU\n");
+    printf("\n示例:\n");
+    printf("  %s 50 127.0.0.1 8080 30\n", prog);
+    printf("  %s -f -b 100 127.0.0.1 8082 5\n", prog);
+    printf("  %s -c -b 100 127.0.0.1 8082 5\n", prog);
+    printf("  %s -c -b 100 192.168.1.100 8082 5   # 跨设备，不传 PID\n", prog);
+}
+
 int main(int argc, char* argv[]) {
+    if (argc > 1 && (strcmp(argv[1], "-h") == 0 ||
+                     strcmp(argv[1], "--help") == 0)) {
+        printHelp(argv[0]);
+        return 0;
+    }
+
     Config cfg;
     int idx = 1;
     if (idx < argc && strcmp(argv[idx], "-f") == 0) {
@@ -332,7 +359,8 @@ int main(int argc, char* argv[]) {
     if (idx < argc) cfg.serverPid = atoi(argv[idx++]);
 
     if (cfg.nclients <= 0 || cfg.duration <= 0) {
-        fprintf(stderr, "用法: %s [-f] [-b] <客户端数量> [IP] [端口] [持续秒数] [服务端PID]\n", argv[0]);
+        fprintf(stderr, "错误: 客户端数量和持续秒数必须为正数\n\n");
+        printHelp(argv[0]);
         return 1;
     }
 
