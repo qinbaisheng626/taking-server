@@ -1,0 +1,88 @@
+// reactor_server.cpp —— 阶段四：事件驱动回显服务器（one loop per thread）
+//
+// 编译: g++ reactor_server.cpp -o rs -std=c++11 -lpthread
+// 运行: ./rs [port]        （默认 8082）
+// 协议: [4B len][2B cmd][4B seq][body]，见 protocol.hpp
+//   阶段四所有 cmd 都回显；阶段六注册 handler 即可接入真实业务。
+//
+// 线程模型：主线程跑 mainLoop + Acceptor，N 个 IO 线程各跑一个 EventLoop。
+//   accept 得到的 fd 轮询分配给 IO loop，连接生命周期内固定在一个线程，
+//   因此连接状态无需加锁。
+
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "acceptor.hpp"
+#include "eventloop.hpp"
+#include "protocol.hpp"
+#include "tcp_connection.hpp"
+
+class Server {
+public:
+    Server(EventLoop* mainLoop, int port)
+        : mainLoop_(mainLoop), acceptor_(mainLoop, port) {}
+
+    void start() {
+        startIoThreads();
+        // 主线程只跑 Acceptor，不处理业务
+        mainLoop_->Run();
+    }
+
+private:
+    // EventLoop 必须在所属线程构造（构造函数记录线程 id），
+    // 所以不能在 Server 构造时于主线程创建，而要放进各 IO 线程里建。
+    void startIoThreads();
+    void onNewConnection(int fd);  // 下一步实现分发
+
+    EventLoop* mainLoop_;
+    Acceptor acceptor_;
+    std::vector<std::unique_ptr<EventLoop>> loops_;
+    std::vector<std::thread> threads_;
+    size_t next_ = 0;
+    chatproto::Dispatcher dispatcher_;
+};
+
+inline void Server::startIoThreads() {
+    size_t n = std::thread::hardware_concurrency();
+    if (n == 0) n = 4;
+    if (n > 8) n = 8;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t ready = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        threads_.emplace_back([&, i]() {
+            std::unique_ptr<EventLoop> loop(new EventLoop());  // 本线程构造
+            EventLoop* p = loop.get();
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                loops_.push_back(std::move(loop));
+                ++ready;
+            }
+            cv.notify_all();
+            p->Run();
+        });
+    }
+
+    // 等所有 IO loop 构造完成并开始运行，再让主线程 accept
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, [&]() { return ready == n; });
+    printf("启动 %zu 个 IO 线程\n", n);
+}
+
+int main(int argc, char* argv[]) {
+    int port = (argc > 1) ? atoi(argv[1]) : 8082;
+    EventLoop mainLoop;
+    Server server(&mainLoop, port);
+
+    printf("事件驱动服务器监听端口 %d ...\n", port);
+    server.start();
+    return 0;
+}
