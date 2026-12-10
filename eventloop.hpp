@@ -47,3 +47,21 @@ private:
     bool running_;
     Poller::ChannelList activeChannels_;
 };
+
+inline void EventLoop::Run() {
+    assertInLoopThread();
+    running_ = true;
+    loop();
+    running_ = false;
+}
+
+inline void EventLoop::loop() {
+    while (running_) {
+        activeChannels_.clear();
+        // 阻塞等待事件，空闲时线程休眠——阶段三 epoll 的 CPU 优势保留
+        poller_.poll(-1, &activeChannels_);
+        for (Channel* channel : activeChannels_) {
+            channel->handleEvent();
+        }
+    }
+}
