@@ -12,6 +12,7 @@
 #pragma once
 
 #include <arpa/inet.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -156,5 +157,33 @@ inline void TcpConnection::handleRead() {
 
         // 业务只拿到完整消息，不必再处理字节流边界
         if (messageCallback_) messageCallback_(shared_from_this(), msg);
+    }
+}
+
+// 尽量把 outBuf 写完；写空就取消 EPOLLOUT，避免「几乎总是可写」
+// 导致 epoll_wait 持续返回而空转。MSG_NOSIGNAL 避免对端关闭时
+// 触发 SIGPIPE 终止进程——比全局 signal(SIGPIPE, SIG_IGN) 更局部。
+inline void TcpConnection::handleWrite() {
+    loop_->assertInLoopThread();
+
+    while (!outBuf_.empty()) {
+        // 用 ::send 避开成员函数 TcpConnection::send 的名字遮蔽
+        ssize_t n = ::send(channel_->fd(), outBuf_.data(), outBuf_.size(), MSG_NOSIGNAL);
+        if (n > 0) {
+            outBuf_.erase(0, static_cast<size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        handleClose();          // 真错误
+        return;
+    }
+
+    if (outBuf_.empty() && (channel_->events() & EPOLLOUT)) {
+        channel_->disableWrite();
+        channel_->update();
+    } else if (!outBuf_.empty() && !(channel_->events() & EPOLLOUT)) {
+        channel_->enableWrite();
+        channel_->update();
     }
 }
