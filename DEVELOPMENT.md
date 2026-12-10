@@ -233,6 +233,83 @@ Channel 把「fd + 关注事件 + 就绪事件 + 读写/关闭/错误回调」�
 
 ---
 
+## 架构总览（一页纸快速回顾）
+
+前面各节按「为什么」展开，本节用图和表把当前实现串成一张全景，便于随时回看。
+
+### 模式：主从 Reactor
+
+```
+                    ┌──────────────────────────┐
+                    │    主线程 mainLoop        │
+                    │  Acceptor + listenChannel │  ← 只 accept，不碰业务
+                    └────────────┬─────────────┘
+                                 │ accept 到 fd → round-robin 选一个 IO loop
+                                 │ runInLoop 投递（靠 eventfd 唤醒目标线程）
+       ┌──────────────┬──────────┴────────┬──────────────┐
+       ▼              ▼                   ▼              ▼
+ ┌───────────┐  ┌───────────┐       ┌───────────┐  ┌───────────┐
+ │ IO 线程 0 │  │ IO 线程 1 │  ...  │ IO 线程 6 │  │ IO 线程 7 │
+ │ EventLoop │  │ EventLoop │       │ EventLoop │  │ EventLoop │
+ │ + Poller  │  │ + Poller  │       │ + Poller  │  │ + Poller  │
+ │ + 若干连接 │  │ + 若干连接 │       │ + 若干连接 │  │ + 若干连接 │
+ └───────────┘  └───────────┘       └───────────┘  └───────────┘
+```
+
+1 个主 Reactor 只建连，8 个从 Reactor 各跑一个 EventLoop 处理连接 IO；连接固定在一个 IO 线程，全程无锁。
+
+### 三个抽象，各管一件事
+
+| 抽象 | 一句话作用 | 实例数量与位置 |
+|---|---|---|
+| **Channel** | 把「一个 fd + 关注事件 + 就绪事件 + 回调」打包成自带说明书的对象 | 3 类：`listenChannel_`（`acceptor.hpp:56`）、每连接 `channel_`（`tcp_connection.hpp:66`）、`wakeupChannel_`（`eventloop.hpp:37`） |
+| **Poller** | 封装 epoll：登记 fd、报告谁就绪、把裸事件翻译成 Channel | 每个 EventLoop 一个（`eventloop.hpp:93`） |
+| **EventLoop** | 阻塞等事件 + 逐个喊号 + 跨线程任务投递 | 1 主 + 8 从 |
+
+### 两个时刻
+
+**时刻 A：连接建立**
+
+```
+客户端 connect
+ → listen fd 可读 → Poller 发现 listenChannel_ 就绪
+ → Channel::handleEvent() → accept
+ → 主线程把 fd 用 runInLoop 投递给某个 IO 线程（eventfd 唤醒）
+ → 该线程创建 TcpConnection（内含 channel_）→ channel->update()
+ → Poller::updateChannel → epoll_ctl 登记
+```
+
+**时刻 B：数据收发**
+
+```
+客户端 send
+ → 连接 fd 可读 → epoll_wait 醒来
+ → Poller 用 data.ptr 回执取出 Channel → setRevents → 填 activeChannels
+ → EventLoop 逐个 handleEvent
+ → Channel 判断事件类型 → readCallback → TcpConnection::handleRead
+ → recv 攒 inBuf → 解帧 → Message{cmd,seq,body}
+ → Dispatcher.dispatch → 默认回显 → encode → send → 原路返回
+```
+
+### 关键代码位置速查
+
+| 想找什么 | 去哪里 |
+|---|---|
+| Channel 定义与事件分发 | `channel.hpp:15` / `:50` |
+| Poller 定义、登记、等待 | `poller.hpp:20` / `:40` / `:60` |
+| 事件循环主流程 | `eventloop.hpp:138` |
+| eventfd 唤醒与任务队列 | `eventloop.hpp:116-136` |
+| 连接对象与收发解帧 | `tcp_connection.hpp:28` / `:97` / `:151` |
+| 主线程分发连接 | `reactor_server.cpp:89` |
+| 协议编解码与 Dispatcher | `protocol.hpp` |
+| 压测客户端三种模式 | `client_stress.cpp`（无选项 / `-f` / `-c`） |
+
+### 一句话记住
+
+**内核只认 fd，Poller 把 fd 翻译成 Channel，EventLoop 只认 Channel 名单，Channel 只认回调，TcpConnection 只认协议，Dispatcher 只认业务——每一环只认识自己的下一环，这就是整个架构。**
+
+---
+
 ## 通用经验（跨阶段）
 
 - **对比数据必须可复现**：每个阶段都用同一个 `client_stress.cpp` 压测，保证结论可比。
