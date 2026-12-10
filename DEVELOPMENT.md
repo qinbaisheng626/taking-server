@@ -104,6 +104,52 @@
 
 ---
 
+## 阶段四：事件驱动框架（`reactor_server.cpp`）
+
+**要解决的问题**：阶段三单 Reactor 单线程，业务计算阻塞整个事件循环，多核机器只用一个核。
+
+### 重要改动与原因
+
+1. **拆出 Channel / Poller / EventLoop / TcpConnection / Acceptor 五个抽象**
+   - `Channel`：一个 fd + 关注事件 + 回调，是三者共同语言；`update/remove` 由所属 EventLoop 注入回调转调，Channel 自身不认识 epoll。
+   - `Poller`：独立封装 `epoll_create/ctl/wait`；`epoll_event.data` 直接存 `Channel*`，事件返回时 O(1) 找回对象。
+   - `EventLoop`：每线程一个，持 Poller + eventfd + pendingTasks；`runInLoop` 同线程直执、跨线程入队唤醒；`doPendingTasks` 先 swap 出队列再执行，不持锁回调。
+   - `TcpConnection`：持 Channel + inBuf/outBuf，`shared_ptr` 自保活；状态只在所属 loop 线程修改，因此无需加锁。
+   - `Acceptor`：主线程只 accept，绑定 `INADDR_ANY` 保留局域网压测能力。
+   - 为什么这样拆：阶段三把 epoll 调用、事件循环、业务混在 main 里，无法多线程复用。拆开后 EventLoop 可在多个线程各跑一份，Channel/Poller 不关心线程归属。
+
+2. **EventLoop 必须在所属线程构造**
+   - 构造函数记录 thread id，`Run()` 用断言校验；用条件变量等 8 个 IO loop 全部就绪后才让主线程 accept。
+   - 为什么：若在主线程构造再交给 IO 线程跑，断言会失败；「线程归属」是全程无锁的前提。
+
+3. **聊天协议雏形 `[4B len][2B cmd][4B seq][body]`**
+   - `Dispatcher` 用 cmd→handler 注册表，未注册的 cmd 默认回显；阶段六只需注册 handler，网络框架不动。
+   - 为什么注册表而非 if-else：业务增长不触碰传输层。`seq` 为阶段六异步响应匹配预留。
+   - 不在服务端做「payload 首字节猜 legacy」的兼容判断——不可靠；对比压测分别启动旧 `es`（配 `-f`）与新 `rs`（配 `-c`）。
+
+4. **细粒度提交：每个 commit 都可编译**
+   - 头文件按依赖顺序提交，用 `g++ -fsyntax-only` 逐文件验证；同一文件分多步时保留自洽类骨架，最后一步补全。19 个 commit 全部可独立编译。
+
+### 验证数据
+
+| 指标 | 阶段三 `es`（`-f`，100 客户端 / 5 秒） | 阶段四 `rs`（`-c`，100 客户端 / 5 秒） |
+|---|---|---|
+| 回显成功 / 失败 | 125958 / 0 | 164108 / 0 |
+| QPS | 23402 | 31508 |
+| 延迟 p50 | 3.557ms | 0.473ms |
+| 延迟 p99 | 16.225ms | 34.534ms |
+
+- 多核验证：`rs` 共 9 线程（1 主线程 + 8 IO 线程）；主线程 CPU 仅 2 jiffies，8 个 IO 线程各 136~196 jiffies——负载确实分摊到多核，而阶段三只有 1 个线程做事。
+- QPS 提升约 35%，p50 降低约 87%；但 **p99 反而从 16ms 升到 34ms**，怀疑与 8 线程调度抖动 / 连接分布不均有关，留待后续阶段分析。
+
+### 遗留问题
+- 单个耗时 handler 仍会阻塞所属 IO loop 上的所有连接，只是范围从「全局」缩小到「本线程」。
+- round-robin 静态分发，无动态负载均衡；无定时器与优雅退出。
+- `Dispatcher::handlers_` 目前只读；阶段六动态注册 handler 时需加锁。
+- 连接表 `connections_` 在建连/断开时加锁，收发热路径无锁——可接受但非全路径无锁。
+
+---
+
 ## 通用经验（跨阶段）
 
 - **对比数据必须可复现**：每个阶段都用同一个 `client_stress.cpp` 压测，保证结论可比。

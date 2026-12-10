@@ -7,7 +7,7 @@
 ## 项目概览
 
 - 项目目录：`/home/liuguanyi/桌面/tak`
-- 当前状态：阶段二（非阻塞 IO）已完成，准备进入阶段三（IO 多路复用）
+- 当前状态：阶段四（事件驱动 one loop per thread）已完成，准备进入阶段五（引入 muduo 库）
 - 项目目标：集群聊天服务器。按「每线程管理连接 → 非阻塞 IO → IO 多路复用 → 事件驱动 → 引入 muduo → 聊天业务 → 集群化」的路线，逐步整合所学知识。
 
 ---
@@ -74,27 +74,30 @@ feat: 初始化用户认证模块
 |---|---|---|
 | 一 | thread-per-connection 回显服务器 | 已完成（`thread_per.cpp`） |
 | 二 | 非阻塞 IO + 长度前缀分帧 | 已完成（`nonblock_server.cpp`） |
-| 三 | IO 多路复用：epoll | 待开始 |
-| 四 | 事件驱动：Channel / EventLoop / Poller / TcpConnection，one loop per thread | 待开始 |
+| 三 | IO 多路复用：epoll | 已完成（`epoll_server.cpp`） |
+| 四 | 事件驱动：Channel / EventLoop / Poller / TcpConnection，one loop per thread | 已完成（`reactor_server.cpp`） |
 | 五 | 引入 muduo 库重写网络层 | 待开始 |
 | 六 | 聊天业务：注册/登录、私聊、群聊、好友、离线消息 + 协议设计 | 待开始 |
 | 七 | 集群化：多节点 + nginx TCP 负载均衡 + Redis + MySQL | 待开始 |
 
-测试工具 `client_stress.cpp` 随阶段演进：支持原始/分帧两种模式，记录资源占用与回显延迟（min/avg/p50/p99/max）。
+测试工具 `client_stress.cpp` 随阶段演进：支持原始（无选项）/ legacy 分帧（`-f`）/ 聊天协议（`-c`，`[len][cmd][seq][body]`）三种模式，记录资源占用与回显延迟（min/avg/p50/p99/max）。
 
 ## 当前状态
 
 - [x] Git 仓库已初始化，`CODEBUDDY.md` 已建立。
 - [x] 阶段一：每线程一连接回显服务器。
 - [x] 阶段二：非阻塞 IO + 分帧，测试客户端支持 `-f` 与延迟统计。
-- [ ] 阶段三：epoll IO 多路复用。
+- [x] 阶段三：epoll IO 多路复用（CPU 忙等 → 空闲接近 0%）。
+- [x] 阶段四：事件驱动框架（Channel/Poller/EventLoop/TcpConnection/Acceptor）+ one loop per thread + 聊天协议雏形，19 个可编译 commit。
 
 ## 待办事项
 
 1. ~~初始化 Git 仓库并提交交接文档。~~（已完成）
 2. ~~明确项目目标并拆分阶段。~~（已完成）
-3. 阶段三：实现 epoll 服务器，对比阶段二的 CPU 忙等问题。
-4. 后续阶段四～七按规划推进，每阶段单独提交。
+3. ~~阶段三：实现 epoll 服务器，对比阶段二的 CPU 忙等问题。~~（已完成）
+4. ~~阶段四：事件驱动 one loop per thread + 聊天协议雏形。~~（已完成）
+5. 阶段五：引入 muduo 库重写网络层；后续阶段六～七按规划推进，每阶段单独提交。
+6. 待分析：阶段四 p99 延迟从阶段三的 16ms 升到 34ms（数据见 `DEVELOPMENT.md`）。
 
 ## 已确认的决定
 
@@ -103,3 +106,4 @@ feat: 初始化用户认证模块
 - 关键代码改动必须立即提交以版本化管理。
 - 用 `DEVELOPMENT.md` 按阶段记录重要改动与决策依据。
 - 项目为集群聊天服务器，按上述 7 阶段路线推进。
+- 阶段四起采用细粒度提交：每个文件拆多个 commit，每步写明「为什么这样设计 / 好处是什么」，并保证每个 commit 都能编译验证（头文件用 `-fsyntax-only`，主程序用完整 `g++`）。
