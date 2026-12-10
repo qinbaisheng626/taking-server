@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "acceptor.hpp"
@@ -26,7 +27,10 @@
 class Server {
 public:
     Server(EventLoop* mainLoop, int port)
-        : mainLoop_(mainLoop), acceptor_(mainLoop, port) {}
+        : mainLoop_(mainLoop), acceptor_(mainLoop, port) {
+        acceptor_.setNewConnectionCallback(
+            [this](int fd) { onNewConnection(fd); });
+    }
 
     void start() {
         startIoThreads();
@@ -46,6 +50,10 @@ private:
     std::vector<std::thread> threads_;
     size_t next_ = 0;
     chatproto::Dispatcher dispatcher_;
+
+    // 仅在建连/断开时加锁，收发数据的热路径仍是无锁的
+    std::mutex connMutex_;
+    std::unordered_map<int, std::shared_ptr<TcpConnection>> connections_;
 };
 
 inline void Server::startIoThreads() {
@@ -75,6 +83,35 @@ inline void Server::startIoThreads() {
     std::unique_lock<std::mutex> lock(mu);
     cv.wait(lock, [&]() { return ready == n; });
     printf("启动 %zu 个 IO 线程\n", n);
+}
+
+// accept 在 mainLoop 线程发生，但 fd 与缓冲区必须在目标 IO 线程里创建，
+// 这样连接后续的所有操作都在同一线程，无需加锁。用 runInLoop 投递。
+inline void Server::onNewConnection(int fd) {
+    if (loops_.empty()) { close(fd); return; }
+
+    EventLoop* ioLoop = loops_[next_++ % loops_.size()].get();
+    ioLoop->runInLoop([this, ioLoop, fd]() {
+        auto conn = std::make_shared<TcpConnection>(ioLoop, fd);
+
+        conn->setMessageCallback(
+            [this](const std::shared_ptr<TcpConnection>& c,
+                   const chatproto::Message& msg) {
+                // 阶段四所有 cmd 都回显；阶段六注册 handler 后由此分发
+                c->send(dispatcher_.dispatch(msg));
+            });
+        conn->setCloseCallback(
+            [this](const std::shared_ptr<TcpConnection>& c) {
+                std::lock_guard<std::mutex> lock(connMutex_);
+                connections_.erase(c->fd());
+            });
+
+        {
+            std::lock_guard<std::mutex> lock(connMutex_);
+            connections_[fd] = conn;
+        }
+        conn->start();
+    });
 }
 
 int main(int argc, char* argv[]) {
