@@ -150,6 +150,65 @@
 
 ---
 
+## 阶段四设计详解：从裸 epoll 到四个抽象
+
+上一节记的是「改了什么」，本节记「为什么这样拆」——把设计动机和关键机制展开，便于后续阶段沿用同一套思路。
+
+### 1. 拆的起点：阶段三的 main 循环混了五件事
+
+`epoll_server.cpp:141-194` 的 `while(true)` 同时做了：
+
+1. `epoll_wait` 等事件；
+2. 用 `if (fd == listen_fd)` 分辨新连接还是老连接；
+3. 对 listen fd 循环 `accept`，塞进 `conns`；
+4. 对连接 fd 调 `handleRead`（收、攒、解帧、生成回显）和 `handleWrite`（发、开关 EPOLLOUT）；
+5. 维护 `map<int, Conn>` 的增删查。
+
+这五件事强耦合在一个函数里。多线程视角下会立刻撞墙：两个线程抢同一个 epoll 实例、`conns` 被并发读写要加锁、一个慢客户端的计算会卡住所有人。**注意问题不是「事件识别不精确」——阶段三的 `if (ev & EPOLLIN)` 判断得很准——而是「等事件」和「处理事件」写在一起，既不能按线程切分，一处阻塞就全局阻塞。**
+
+### 2. 第一刀为什么拆 Channel
+
+阶段三里「一个 fd 该干什么」是散的：关注什么事件写在 `epoll_ctl` 处，就绪后调谁写在 main 的 if/else 里，fd 存在 `Conn.fd` 里，靠 fd 这个数字隐式配对。
+
+Channel 把「fd + 关注事件 + 就绪事件 + 读写/关闭/错误回调」收进**同一个对象**。打个比方：Channel 是病人的**挂号单**，上面写着「挂什么科（events）」和「该找哪个医生（callback）」；分诊台只喊号，病人拿单子自己去找医生。
+
+三个具体作用：
+
+- **自带说明书**：数据和行为绑在一起，不再靠散落三处 + fd 隐式配对，改一处即可。
+- **让事件循环变傻，从而能多线程复制**：事件循环退化成 `for (Channel* ch : activeChannels_) ch->handleEvent();`，不认识 Conn、业务和 epoll。正因为它「傻」，8 个线程各跑一份才互不打架——若循环里写满 `handleRead(conns[fd])`，复制 8 份就是 8 个线程抢同一个 map。
+- **可搬运**：一个 fd 的数据和行为都在同一个对象里，交给另一个线程时只要把它的 `update/remove` 改成目标线程的 EventLoop，整个连接的行为就跟着迁移。阶段三的 `Conn` 只有数据没有行为，做不到。
+
+**Channel 为什么不自己调 `epoll_ctl`**：若 Channel 自己调，就和 epoll 绑死了，将来换 poll/kqueue 要改所有 Channel。现在它只说「我关注的事件变了，请帮我更新」，具体怎么注册交给 Poller——这就是「只有 Poller 认识 epoll」这条边界的由来。
+
+### 3. 事件回来怎么找到 Channel：`data.ptr` 回执
+
+不是拿 fd 去查表。注册时把 **Channel 对象地址**埋进 `epoll_event.data.ptr`（`poller.hpp:44`），内核不解释这个字段，事件就绪时原样还回（`poller.hpp:64`），取出来直接就是 `Channel*`。
+
+- `fd` 是给内核的：告诉它监听谁、监听什么事件。
+- `data.ptr` 是给自己的：**回执**，用来还原出对象。
+
+好处是 O(1) 且无锁——`fd→Channel` 的 map 是共享状态，多线程查找要加锁，而回执是每个事件自带的。前提是 Channel 对象**地址稳定且活着**：由 `TcpConnection` 的 `unique_ptr<Channel>`（地址不变）+ `shared_ptr` 自保活（回调期间不析构）+ 关闭时先 `EPOLL_CTL_DEL` 再释放来保证。
+
+### 4. Poller 为什么存在：划边界，不是省代码
+
+若 EventLoop 里直接写 `epoll_wait`、遍历 `epoll_event`、转 `data.ptr`，它就和 epoll 绑死了。抽出 Poller 后，EventLoop 只看到 `poller_.poll(-1, &activeChannels_)`，完全不知道底层是 epoll、poll 还是 kqueue。
+
+- **可替换**：换 IO 多路复用实现只改 Poller 一个文件，上层不动。
+- **脏活集中**：把内核裸事件翻译成 `Channel*` 列表（`poller.hpp:60-67`）只做一次，EventLoop 拿到的是干净的业务对象。
+- **状态集中**：`fd→Channel` 映射（`poller.hpp:37`）、ADD/MOD/DEL 判断（`poller.hpp:40-53`）都在一处，防止重复注册。
+
+类比：**Poller 是翻译官，EventLoop 是调度员**。调度员不懂 `epoll_event` 这门外语，翻译官把它翻成调度员能懂的名单。
+
+`activeChannels` 就是这张名单。没有它，Poller 直接调 `handleEvent` 就又变成「等事件 + 处理事件」揉在一起；有了名单，Poller 只管「谁就绪了」，EventLoop 只管「逐个处理」，中间用 `vector<Channel*>` 这个极窄接口隔开。名单每轮 `clear()` 复用，且是 EventLoop 的成员，所以每个线程有自己的一份。
+
+### 5. EventLoop 与 TcpConnection 的定位
+
+**EventLoop 不只是「不让 main 臃肿」**——那写个函数就够了。做成对象是因为它是**可复制的运行单元**：每个 IO 线程跑一个实例，各自持有独立的 Poller、activeChannels 和任务队列。
+
+**TcpConnection 是连接的状态本体，Channel 是它的事件入口**：Channel 只喊「读就绪了」，真正干活的是 `TcpConnection::handleRead`——收数据、攒缓冲、解帧、调业务。它比阶段三的 `Conn` 多了两样东西：**行为**（收发解帧都在自己身上）和**生命周期**（回调开头 `auto self = shared_from_this()`，即使连接刚从表里删除，正在执行的回调也不会让对象半路析构）。
+
+---
+
 ## 通用经验（跨阶段）
 
 - **对比数据必须可复现**：每个阶段都用同一个 `client_stress.cpp` 压测，保证结论可比。
