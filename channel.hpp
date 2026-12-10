@@ -15,6 +15,7 @@
 class Channel {
 public:
     using EventCallback = std::function<void()>;
+    using UpdateCallback = std::function<void(Channel*)>;
 
     explicit Channel(int fd, uint32_t events = 0)
         : fd_(fd), events_(events), revents_(0) {}
@@ -36,6 +37,14 @@ public:
     void setWriteCallback(EventCallback cb) { writeCallback_ = std::move(cb); }
     void setCloseCallback(EventCallback cb) { closeCallback_ = std::move(cb); }
     void setErrorCallback(EventCallback cb) { errorCallback_ = std::move(cb); }
+
+    // 由所属 EventLoop 注入，Channel 自身不调用 epoll、也不依赖 EventLoop
+    // 的完整定义：这样 Channel 可独立编译、独立演进，保持「只有 Poller
+    // 认识 epoll」这条边界。
+    void setUpdateCallback(UpdateCallback cb) { updateCallback_ = std::move(cb); }
+    void setRemoveCallback(UpdateCallback cb) { removeCallback_ = std::move(cb); }
+    void update() { if (updateCallback_) updateCallback_(this); }
+    void remove() { if (removeCallback_) removeCallback_(this); }
 
     // 按位分发就绪事件；连接保活由持有 Channel 的 TcpConnection 负责
     void handleEvent() {
@@ -64,4 +73,6 @@ private:
     EventCallback writeCallback_;
     EventCallback closeCallback_;
     EventCallback errorCallback_;
+    UpdateCallback updateCallback_;
+    UpdateCallback removeCallback_;
 };
