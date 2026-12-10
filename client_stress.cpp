@@ -2,8 +2,9 @@
 // 配套 thread_per.cpp（每连接一线程回显服务器）使用
 //
 // 编译: g++ client_stress.cpp -o cs -std=c++11 -lpthread
-// 用法: ./cs [-f] [-b] <客户端数量> [服务器IP] [端口] [持续秒数] [服务端PID]
-//   -f  启用 4字节大端长度 + payload 的分帧协议（用于非阻塞/IO多路复用版本）
+// 用法: ./cs [-f|-c] [-b] <客户端数量> [服务器IP] [端口] [持续秒数] [服务端PID]
+//   -f  启用 4字节大端长度 + payload 的分帧协议（阶段二/三的 legacy 基线）
+//   -c  启用聊天协议雏形 [4B len][2B cmd][4B seq][body]（阶段四）
 //   -b  全速压测模式：取消每秒间歇，持续发请求，输出 QPS（用于测吞吐上限）
 // 示例:
 //   ./cs 50 127.0.0.1 8080 30                  # 原始回显（阶段一）
@@ -39,6 +40,8 @@
 #include <thread>
 #include <vector>
 
+#include "protocol.hpp"
+
 struct Config {
     int nclients = 20;
     std::string ip = "127.0.0.1";
@@ -46,6 +49,7 @@ struct Config {
     int duration = 30;
     int serverPid = 0;  // 0 表示不监控服务端进程
     bool framed = false;  // true: 4字节长度前缀 + payload
+    bool chat = false;    // true: 聊天协议雏形 [len][cmd][seq][body]
     bool benchmark = false;  // true: 全速压测，取消每秒间歇
 };
 
@@ -290,6 +294,11 @@ int main(int argc, char* argv[]) {
         cfg.framed = true;
         ++idx;
     }
+    if (idx < argc && strcmp(argv[idx], "-c") == 0) {
+        cfg.chat = true;
+        cfg.framed = true;  // 聊天帧也是分帧，复用分帧的读取路径
+        ++idx;
+    }
     if (idx < argc && strcmp(argv[idx], "-b") == 0) {
         cfg.benchmark = true;
         ++idx;
@@ -307,7 +316,7 @@ int main(int argc, char* argv[]) {
 
     printf("启动 %d 个客户端 -> %s:%d，持续 %d 秒%s%s%s\n",
            cfg.nclients, cfg.ip.c_str(), cfg.port, cfg.duration,
-           cfg.framed ? "（分帧协议）" : "（原始回显）",
+           cfg.chat ? "（聊天协议）" : (cfg.framed ? "（分帧协议）" : "（原始回显）"),
            cfg.benchmark ? "（全速压测）" : "",
            cfg.serverPid > 0 ? "（同时监控服务端资源）" : "");
 
