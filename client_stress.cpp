@@ -194,11 +194,14 @@ static void clientWorker(int id, const Config& cfg) {
                     std::chrono::seconds(cfg.duration);
     int seq = 0;
     while (!g_stop && std::chrono::steady_clock::now() < deadline) {
-        std::string msg = "ping-" + std::to_string(id) + "-" + std::to_string(seq++);
+        uint32_t curSeq = static_cast<uint32_t>(seq++);
+        std::string msg = "ping-" + std::to_string(id) + "-" + std::to_string(curSeq);
 
-        // 原始模式直接发 payload；分帧模式前面加 4 字节大端长度
+        // 聊天模式用协议编码（含 cmd/seq）；legacy 分帧只加 4 字节长度
         std::string wire = msg;
-        if (cfg.framed) {
+        if (cfg.chat) {
+            wire = chatproto::encode(chatproto::Cmd::kEcho, curSeq, msg);
+        } else if (cfg.framed) {
             uint32_t len = htonl((uint32_t)msg.size());
             wire.assign((const char*)&len, 4);
             wire += msg;
@@ -211,7 +214,26 @@ static void clientWorker(int id, const Config& cfg) {
         }
 
         std::string echo;
-        if (cfg.framed) {
+        if (cfg.chat) {
+            char hdr[4];
+            if (!recvExact(fd, hdr, 4)) { g_fail++; break; }
+            uint32_t len;
+            memcpy(&len, hdr, 4);
+            len = ntohl(len);
+            if (len > 65536) { g_fail++; break; }
+            std::string payload(len, '\0');
+            if (len > 0 && !recvExact(fd, &payload[0], len)) { g_fail++; break; }
+
+            // 校验 cmd / seq / body 三者都匹配，seq 可抓出异步响应错配
+            chatproto::Message resp;
+            if (!chatproto::decode(payload.data(), payload.size(), &resp) ||
+                resp.cmd != chatproto::Cmd::kEcho ||
+                resp.seq != curSeq || resp.body != msg) {
+                g_fail++;
+                break;
+            }
+            echo = resp.body;
+        } else if (cfg.framed) {
             char hdr[4];
             if (!recvExact(fd, hdr, 4)) { g_fail++; break; }
             uint32_t len;
