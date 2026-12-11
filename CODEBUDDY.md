@@ -92,6 +92,7 @@ feat: 初始化用户认证模块
 - [x] 阶段三：epoll IO 多路复用（CPU 忙等 → 空闲接近 0%）。
 - [x] 阶段四：事件驱动框架（Channel/Poller/EventLoop/TcpConnection/Acceptor）+ one loop per thread + 聊天协议雏形，19 个可编译 commit。
 - [x] 目录重组：按阶段分目录、协议独立到 `include/`、产物归 `bin/`；新增 `README.md` 与 `docs/TESTING.md`，全部路径引用已同步更新。
+- [x] HTTP 压测接口：并存新增 `tests/http_echo_server.cpp` + `http_connection.hpp`（复用 reactor 四组件，不动阶段四），产物 `bin/http_echo`；用 wrk2 完成压测并交叉验证 p99 来源。
 
 ## 待办事项
 
@@ -100,8 +101,8 @@ feat: 初始化用户认证模块
 3. ~~阶段三：实现 epoll 服务器，对比阶段二的 CPU 忙等问题。~~（已完成）
 4. ~~阶段四：事件驱动 one loop per thread + 聊天协议雏形。~~（已完成）
 5. 阶段五：引入 muduo 库重写网络层；后续阶段六～七按规划推进，每阶段单独提交。
-6. 待分析：阶段四 p99 延迟从阶段三的 16ms 升到 34ms（数据见 `docs/DEVELOPMENT.md`）。
-7. 待分析：阶段四服务器在客户端全部断开后出现段错误（core dump），排查关闭路径。
+6. 待分析（结论已修正）：阶段四 p99 从 16ms 升到 34ms，原怀疑 `cs` 的全局 mutex 污染测量；但 wrk2 压 HTTP 服务器得 p99≈33ms，与 cs 接近，说明长尾更可能来自事件驱动框架/调度，而非测量工具。继续用绑核/跨机验证。
+7. 部分已修复：段错误根因经 ASan 定位为 `Channel::handleEvent()` 的 UAF（EPOLLIN|EPOLLOUT 同时就绪时读回调内同步关闭、delete Channel，返回后仍访问 writeCallback_）。HTTP 版已用延迟关闭修复（commit 538ba75）；**阶段四 `TcpConnection` 同样中招，尚未修复**——这是下一步优先项。
 
 ## 已确认的决定
 
