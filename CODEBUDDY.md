@@ -82,7 +82,9 @@ feat: 初始化用户认证模块
 | 六 | 聊天业务：注册/登录、私聊、群聊、好友、离线消息 + 协议设计 | 待开始 |
 | 七 | 集群化：多节点 + nginx TCP 负载均衡 + Redis + MySQL | 待开始 |
 
-测试工具 `tests/client_stress.cpp` 随阶段演进：支持原始（无选项）/ legacy 分帧（`-f`）/ 聊天协议（`-c`，`[len][cmd][seq][body]`）三种模式，记录资源占用与回显延迟（min/avg/p50/p99/max）。
+测试工具有两套：
+- `tests/client_stress.cpp`（`bin/cs`）随阶段演进：支持原始（无选项）/ legacy 分帧（`-f`）/ 聊天协议（`-c`，`[len][cmd][seq][body]`）三种模式，记录资源占用与回显延迟（min/avg/p50/p99/max）。
+- `tests/bench.sh` + `bin/http_echo` + wrk2：交互式压测，手动输入连接数（单个/多个/范围），饱和速率测各连接数的 QPS 拐点；首个参数可传服务端 IP 做跨设备压测。**后续各阶段的性能验证统一用这套**（`./tests/bench.sh [IP] 10 50 100`），跨设备数据才可信。
 
 ## 当前状态
 
@@ -112,3 +114,4 @@ feat: 初始化用户认证模块
 - 用 `docs/DEVELOPMENT.md` 按阶段记录重要改动与决策依据；用 `docs/TESTING.md` 记录如何测试与度量。
 - 项目为集群聊天服务器，按上述 7 阶段路线推进。
 - 阶段四起采用细粒度提交：每个文件拆多个 commit，每步写明「为什么这样设计 / 好处是什么」，并保证每个 commit 都能编译验证（头文件用 `-fsyntax-only`，主程序用完整 `g++`）。
+- 后续阶段（五～七）都在当前项目目录推进，不另起新项目；性能验证统一用 `tests/bench.sh` + `bin/http_echo` + wrk2，优先跨设备测试以避免单机抢核失真。
