@@ -310,6 +310,45 @@ Channel 把「fd + 关注事件 + 就绪事件 + 读写/关闭/错误回调」�
 
 ---
 
+## HTTP 压测接口（用 wrk2 交叉验证）
+
+**要解决的问题**：用户不想用自写的 `cs`（认为自写客户端测自写服务器缺少独立性），希望用工业级工具 wrk2 压测。但 wrk2 只说 HTTP，而阶段四是二进制协议 `[len][cmd][seq][body]`。
+
+### 重要改动与原因
+
+1. **并存新增 HTTP 服务器，不改阶段四**
+   - 新增 `tests/http_connection.hpp`（只认 HTTP 的连接类）+ `tests/http_echo_server.cpp`（装配骨架），复用协议无关的 `Channel/Poller/EventLoop/Acceptor`。
+   - 为什么不泛化 `TcpConnection` 注入解码器：那要改 `handleRead` 的解帧、`MessageCallback` 类型、`Dispatcher` 三处，动到 19 个已验证 commit 的核心。并存方案把 HTTP 的 bug 隔离在新文件，不污染二进制协议基线。
+   - 装配骨架（Server 类）定义在 `reactor_server.cpp` 里且带 `main()`，无法链接复用，只能复制约 80 行——这是"不碰已验证代码"的代价。
+
+2. **路由作为 RequestCallback 注入**
+   - `GET /` 返回固定小 body，`GET /<n>` 返回 n 字节。连接类只管拆帧/解析/格式化，业务由服务器注入——与 `TcpConnection` 的 `MessageCallback` 同构。
+   - 不同 body 大小用于对比文本协议的每请求开销。
+
+3. **TCP_NODELAY + 热路径零日志**
+   - 小响应多，关 Nagle 避免 ACK 延迟拖高 p99；热路径 `printf` 会彻底破坏延迟数据。
+
+### 验证数据
+
+同机、`-R3000`（服务端吞吐 ≈ 2800 rps）：
+
+| 路径 | p50 | p99 | 备注 |
+|---|---|---|---|
+| `/` | 9.6ms | 34.6ms | 固定小 body |
+| `/` 绑核后 | 9.1ms | 32.7ms | 服务端 0-7、wrk 8-15 |
+
+wrk2 测得的 p99 ≈ 33ms 与 `cs` 测二进制协议的 34.5ms 相当 → **修正了"cs 全局 mutex 污染 p99"的最初怀疑**：长尾更可能来自事件驱动框架/调度，而非测量工具。这是独立工具交叉验证的价值。
+
+### 压测中发现并修复的 UAF
+
+wrk2 高并发刚接上时服务器段错误。ASan（`-O2 -fsanitize=address`）定位到 `Channel::handleEvent()`（`channel.hpp:62`）heap-use-after-free：`EPOLLIN|EPOLLOUT` 同时就绪时，读回调内的 `handleClose()` 同步析构 Channel，但 `handleEvent` 返回后仍访问 `writeCallback_`。curl 单请求不触发、wrk2 必现。
+
+修复：关闭动作 `queueInLoop` 延迟到下次迭代并捕获 self 保活（commit `538ba75`）。
+
+**重要**：这是**阶段四框架的共性问题**，`TcpConnection` 同样中招——也解释了之前 `rs` 服务器的段错误。目前只在 HTTP 连接类修复，二进制协议服务器（`rs`）的同源 bug 仍处于待修状态。
+
+---
+
 ## 通用经验（跨阶段）
 
 - **对比数据必须可复现**：每个阶段都用同一个 `tests/client_stress.cpp` 压测，保证结论可比。
