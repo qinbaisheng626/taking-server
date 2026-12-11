@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # build.sh —— 一键编译所有阶段的服务器与压测客户端
 # 用法: ./build.sh          （从项目根目录执行）
-# 产物: bin/tp  bin/nbs  bin/es  bin/rs  bin/cs
+# 产物: bin/tp  bin/nbs  bin/es  bin/rs  bin/cs  bin/http_echo
 set -e
 
 cd "$(dirname "$0")"
@@ -19,6 +19,8 @@ $CXX stage3_epoll/epoll_server.cpp -o bin/es
 $CXX stage4_reactor/reactor_server.cpp -o bin/rs -I include
 # 压测客户端（跨目录引用 include/protocol.hpp）
 $CXX tests/client_stress.cpp -o bin/cs -I include
+# HTTP 回显服务器（压测工具，复用 stage4_reactor 的协议无关组件）
+$CXX tests/http_echo_server.cpp -o bin/http_echo -I stage4_reactor
 
 echo "编译完成:"
 ls -l bin/
