@@ -27,6 +27,10 @@
 class HttpConnection : public std::enable_shared_from_this<HttpConnection> {
 public:
     using CloseCallback = std::function<void(const std::shared_ptr<HttpConnection>&)>;
+    // 路由回调：连接类只管拆帧/解析/格式化，业务逻辑（GET / 或 /n）由服务器注入。
+    // 与 TcpConnection 的 MessageCallback 同构，保持职责边界一致。
+    using RequestCallback = std::function<std::string(
+        const std::string& method, const std::string& path)>;
 
     HttpConnection(EventLoop* loop, int fd);
     ~HttpConnection();
@@ -37,6 +41,7 @@ public:
     void start();
     void send(const std::string& bytes);   // 任意线程可调用，投递到所属 loop
     void setCloseCallback(CloseCallback cb) { closeCallback_ = std::move(cb); }
+    void setRequestCallback(RequestCallback cb) { requestCallback_ = std::move(cb); }
 
     int fd() const { return channel_->fd(); }
 
@@ -50,6 +55,7 @@ private:
     std::string inBuf_;
     std::string outBuf_;
     CloseCallback closeCallback_;
+    RequestCallback requestCallback_;
 };
 
 inline HttpConnection::HttpConnection(EventLoop* loop, int fd)
@@ -108,8 +114,57 @@ inline void HttpConnection::handleClose() {
     if (closeCallback_) closeCallback_(shared_from_this());
 }
 
-// 下一步填充：读请求、拆帧、回显（HTTP 解析）
-inline void HttpConnection::handleRead() {}
+// 读到 EAGAIN 为止；攒入 inBuf_ 后按 \r\n\r\n 拆 HTTP 请求头。
+// wrk2 默认 GET 无 body，找到空行即一条完整请求；用 while 循环兼容粘包。
+// 热路径零日志：任何 printf 都会破坏延迟数据。
+inline void HttpConnection::handleRead() {
+    loop_->assertInLoopThread();
+    char buf[8192];
+
+    while (true) {
+        ssize_t n = recv(channel_->fd(), buf, sizeof(buf), 0);
+        if (n > 0) {
+            inBuf_.append(buf, static_cast<size_t>(n));
+            continue;
+        }
+        if (n == 0) { handleClose(); return; }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        handleClose();
+        return;
+    }
+
+    const std::string kSep = "\r\n\r\n";
+    while (true) {
+        size_t sep = inBuf_.find(kSep);
+        if (sep == std::string::npos) break;          // 半包：等下次数据
+
+        // 请求头第一行形如 "GET /4096 HTTP/1.1"
+        size_t lineEnd = inBuf_.find("\r\n");
+        if (lineEnd == std::string::npos || lineEnd > sep) { handleClose(); return; }
+        std::string requestLine = inBuf_.substr(0, lineEnd);
+
+        size_t sp1 = requestLine.find(' ');
+        size_t sp2 = requestLine.find(' ', sp1 == std::string::npos ? 0 : sp1 + 1);
+        if (sp1 == std::string::npos || sp2 == std::string::npos) { handleClose(); return; }
+        std::string method = requestLine.substr(0, sp1);
+        std::string path = requestLine.substr(sp1 + 1, sp2 - sp1 - 1);
+
+        size_t consumed = sep + kSep.size();
+        inBuf_.erase(0, consumed);                    // 消费这条请求头
+
+        // 业务逻辑由服务器注入；未设回调时回空 body
+        std::string body = requestCallback_ ? requestCallback_(method, path) : std::string();
+
+        // Content-Length 必须精确，否则 wrk2 会错判响应边界，延迟数据作废。
+        // HTTP/1.1 默认 keep-alive，不写 Connection: close。
+        std::string resp = "HTTP/1.1 200 OK\r\n"
+                           "Content-Type: text/plain\r\n"
+                           "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                           "\r\n" + body;
+        send(resp);                                   // 投递到本 loop，outBuf_ 排队
+    }
+}
 
 // 下一步填充：缓冲发送 + EPOLLOUT 按需开关
 inline void HttpConnection::handleWrite() {}
