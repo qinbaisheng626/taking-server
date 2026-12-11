@@ -9,6 +9,8 @@
 - 项目目录：`/home/liuguanyi/桌面/tak`
 - 当前状态：阶段四（事件驱动 one loop per thread）已完成，准备进入阶段五（引入 muduo 库）
 - 项目目标：集群聊天服务器。按「每线程管理连接 → 非阻塞 IO → IO 多路复用 → 事件驱动 → 引入 muduo → 聊天业务 → 集群化」的路线，逐步整合所学知识。
+- 目录结构：按阶段分目录——`stage1_thread_per/`、`stage2_nonblock/`、`stage3_epoll/`、`stage4_reactor/`；共享协议在 `include/protocol.hpp`，压测客户端在 `tests/client_stress.cpp`，文档在 `docs/`，编译产物在 `bin/`（gitignore）。入口文档为 `README.md`。
+- 编译与测试：从根目录 `./build.sh` 一键编译全部产物到 `bin/`；如何测试见 `docs/TESTING.md`。
 
 ---
 
@@ -17,7 +19,7 @@
 1. **一次只做一件事**：每次会话/每轮操作聚焦一个明确的任务，完成后再开始下一个。
 2. **需求分阶段**：当需求较大时，先拆分为若干阶段，并与用户确认阶段划分，再逐阶段实施。
 3. **及时交接**：每完成一个有意义的节点，更新本文件的「当前状态」与「待办事项」。
-4. **记录决策依据**：每完成一个阶段，在 `DEVELOPMENT.md` 中写明该阶段的**重要改动**及**为什么这样做**（要解决的问题、设计取舍、验证数据）；该文档更新与代码改动分开提交。
+4. **记录决策依据**：每完成一个阶段，在 `docs/DEVELOPMENT.md` 中写明该阶段的**重要改动**及**为什么这样做**（要解决的问题、设计取舍、验证数据）；该文档更新与代码改动分开提交。
 
 ---
 
@@ -72,15 +74,15 @@ feat: 初始化用户认证模块
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| 一 | thread-per-connection 回显服务器 | 已完成（`thread_per.cpp`） |
-| 二 | 非阻塞 IO + 长度前缀分帧 | 已完成（`nonblock_server.cpp`） |
-| 三 | IO 多路复用：epoll | 已完成（`epoll_server.cpp`） |
-| 四 | 事件驱动：Channel / EventLoop / Poller / TcpConnection，one loop per thread | 已完成（`reactor_server.cpp`） |
+| 一 | thread-per-connection 回显服务器 | 已完成（`stage1_thread_per/thread_per.cpp`） |
+| 二 | 非阻塞 IO + 长度前缀分帧 | 已完成（`stage2_nonblock/nonblock_server.cpp`） |
+| 三 | IO 多路复用：epoll | 已完成（`stage3_epoll/epoll_server.cpp`） |
+| 四 | 事件驱动：Channel / EventLoop / Poller / TcpConnection，one loop per thread | 已完成（`stage4_reactor/reactor_server.cpp`） |
 | 五 | 引入 muduo 库重写网络层 | 待开始 |
 | 六 | 聊天业务：注册/登录、私聊、群聊、好友、离线消息 + 协议设计 | 待开始 |
 | 七 | 集群化：多节点 + nginx TCP 负载均衡 + Redis + MySQL | 待开始 |
 
-测试工具 `client_stress.cpp` 随阶段演进：支持原始（无选项）/ legacy 分帧（`-f`）/ 聊天协议（`-c`，`[len][cmd][seq][body]`）三种模式，记录资源占用与回显延迟（min/avg/p50/p99/max）。
+测试工具 `tests/client_stress.cpp` 随阶段演进：支持原始（无选项）/ legacy 分帧（`-f`）/ 聊天协议（`-c`，`[len][cmd][seq][body]`）三种模式，记录资源占用与回显延迟（min/avg/p50/p99/max）。
 
 ## 当前状态
 
@@ -89,6 +91,7 @@ feat: 初始化用户认证模块
 - [x] 阶段二：非阻塞 IO + 分帧，测试客户端支持 `-f` 与延迟统计。
 - [x] 阶段三：epoll IO 多路复用（CPU 忙等 → 空闲接近 0%）。
 - [x] 阶段四：事件驱动框架（Channel/Poller/EventLoop/TcpConnection/Acceptor）+ one loop per thread + 聊天协议雏形，19 个可编译 commit。
+- [x] 目录重组：按阶段分目录、协议独立到 `include/`、产物归 `bin/`；新增 `README.md` 与 `docs/TESTING.md`，全部路径引用已同步更新。
 
 ## 待办事项
 
@@ -97,13 +100,14 @@ feat: 初始化用户认证模块
 3. ~~阶段三：实现 epoll 服务器，对比阶段二的 CPU 忙等问题。~~（已完成）
 4. ~~阶段四：事件驱动 one loop per thread + 聊天协议雏形。~~（已完成）
 5. 阶段五：引入 muduo 库重写网络层；后续阶段六～七按规划推进，每阶段单独提交。
-6. 待分析：阶段四 p99 延迟从阶段三的 16ms 升到 34ms（数据见 `DEVELOPMENT.md`）。
+6. 待分析：阶段四 p99 延迟从阶段三的 16ms 升到 34ms（数据见 `docs/DEVELOPMENT.md`）。
+7. 待分析：阶段四服务器在客户端全部断开后出现段错误（core dump），排查关闭路径。
 
 ## 已确认的决定
 
 - 采用 CODEBUDDY.md 作为会话交接文档。
 - 采用 Conventional Commits 规范，一次提交只做一件事，分阶段需求逐阶段细化提交。
 - 关键代码改动必须立即提交以版本化管理。
-- 用 `DEVELOPMENT.md` 按阶段记录重要改动与决策依据。
+- 用 `docs/DEVELOPMENT.md` 按阶段记录重要改动与决策依据；用 `docs/TESTING.md` 记录如何测试与度量。
 - 项目为集群聊天服务器，按上述 7 阶段路线推进。
 - 阶段四起采用细粒度提交：每个文件拆多个 commit，每步写明「为什么这样设计 / 好处是什么」，并保证每个 commit 都能编译验证（头文件用 `-fsyntax-only`，主程序用完整 `g++`）。
