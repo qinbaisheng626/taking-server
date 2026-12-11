@@ -49,6 +49,7 @@ private:
     void handleRead();
     void handleWrite();
     void handleClose();
+    void scheduleClose();   // 延迟到下次事件循环迭代关闭，避开 Channel::handleEvent 栈
 
     EventLoop* loop_;
     std::unique_ptr<Channel> channel_;
@@ -56,6 +57,7 @@ private:
     std::string outBuf_;
     CloseCallback closeCallback_;
     RequestCallback requestCallback_;
+    bool closing_ = false;
 };
 
 inline HttpConnection::HttpConnection(EventLoop* loop, int fd)
@@ -107,11 +109,20 @@ inline void HttpConnection::send(const std::string& bytes) {
     });
 }
 
-// 下一步填充：处理关闭事件
+// 关闭必须延迟到下一次 loop 迭代：
+// Channel::handleEvent 在 readCallback 返回后还会访问 writeCallback_，
+// 若在此同步 remove/析构，Channel 被 delete 而 handleEvent 仍在用，造成 UAF
+// （ASan 已确认：EPOLLIN|EPOLLOUT 同时就绪时必现）。
+// queueInLoop 捕获 self 保活，等 handleEvent 安全返回后才真正关闭。
 inline void HttpConnection::handleClose() {
     loop_->assertInLoopThread();
-    channel_->remove();
-    if (closeCallback_) closeCallback_(shared_from_this());
+    if (closing_) return;
+    closing_ = true;
+    auto self = shared_from_this();
+    loop_->queueInLoop([this, self]() {
+        channel_->remove();
+        if (closeCallback_) closeCallback_(self);
+    });
 }
 
 // 读到 EAGAIN 为止；攒入 inBuf_ 后按 \r\n\r\n 拆 HTTP 请求头。
