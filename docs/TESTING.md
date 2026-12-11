@@ -225,7 +225,105 @@ netperf -H <server_ip> -t TCP_RR -l 30 -T 6,2 -j -- -o P50_LATENCY,P99_LATENCY,T
 
 ---
 
-## 7. 排障
+## 7. 问题复现命令清单（可直接复制）
+
+把散落在上文的现象整理成「复现配方」。**每次只跑一个配方**：先确认端口未被占用（`ss -ltnp | grep 808`），压测前统一 `./build.sh`。每条命令都在项目根目录执行，除非另注。
+
+### 7.1 阶段二忙等：空闲也 CPU 100%
+
+```bash
+./bin/nbs 8081 &                       # 终端 A
+./bin/cs -f 20 127.0.0.1 8081 10 $!    # 终端 B；$! 是 nbs 的 PID
+```
+
+判据：客户端报告的 CPU 长期 97%~100%，即使没有活跃连接也如此——证明「只设非阻塞、不阻塞在 poll/epoll 上」会忙等。
+
+### 7.2 阶段三对比：换成 epoll 后 CPU≈0
+
+```bash
+./bin/es 8082 &                        # 终端 A；注意 nbs 用 8081，es 用 8082
+./bin/cs -f 100 127.0.0.1 8082 10 $!   # 终端 B
+```
+
+判据：同样有流量，CPU 从 ~100% 降到接近 0。这是阶段二/三的唯一变量。
+
+### 7.3 阶段四 p99 长尾（待分析问题，尚未修复）
+
+```bash
+./bin/rs 8082 &                             # 终端 A
+./bin/cs -c -b 100 127.0.0.1 8082 30 $!     # 终端 B；并发数依次换 50/100/500
+```
+
+判据：记录 p50 / p99，基线见第 6 节表（100 客户端：p50 0.473ms、p99 34.534ms；阶段三 p99 16.225ms）。**必须加 `-b`**：不加是每秒间歇，测不出饱和长尾。
+
+用 wrk2 独立交叉验证，排除 `cs` 全局 mutex 污染测量：
+
+```bash
+./bin/http_echo 8083 &
+cd tools/wrk2
+LUA_PATH="./src/?.lua;;" ./wrk -t2 -c40 -d8s -R3000 --latency http://127.0.0.1:8083/
+LUA_PATH="./src/?.lua;;" ./wrk -t2 -c40 -d8s -R3000 --latency http://127.0.0.1:8083/4096
+```
+
+判据：p99 若同样约 33ms，说明长尾来自事件驱动框架/调度，而非 `cs`。
+
+### 7.4 UAF 段错误（HTTP 版已修；二进制版 `rs` 未修）
+
+复现 `rs` 的段错误（同源 bug，当前仍存在）：
+
+```bash
+./bin/rs 8082 &
+./bin/cs -c -b 200 127.0.0.1 8082 10        # 并发开到 200~500，不加间歇
+```
+
+判据：服务端在连接刚接上时 `Segmentation fault`（查 core 或 `dmesg`）。curl 单请求不触发，必须高并发。
+
+验证 HTTP 版的修复（commit `538ba75`）：
+
+```bash
+./bin/http_echo 8083 &
+cd tools/wrk2
+LUA_PATH="./src/?.lua;;" ./wrk -t2 -c200 -d10s -R3000 --latency http://127.0.0.1:8083/
+```
+
+判据：不再段错误。若要复现修复前的原始 UAF 作对比，在独立 worktree 中回退到 `538ba75^` 后用下面的 ASan 方式重编译——不要直接 `git checkout` 污染主工作区。
+
+用 ASan 定位（报出 `Channel::handleEvent()` 的 heap-use-after-free）：
+
+```bash
+g++ tests/http_echo_server.cpp -o bin/http_echo_asan -std=c++11 -lpthread \
+    -I stage4_reactor -g -O1 -fsanitize=address -fno-omit-frame-pointer
+./bin/http_echo_asan 8083 &
+cd tools/wrk2
+LUA_PATH="./src/?.lua;;" ./wrk -t2 -c200 -d10s -R3000 --latency http://127.0.0.1:8083/
+```
+
+### 7.5 区分真瓶颈与单机抢核
+
+同一命令分别在本机和跨设备跑，对比 QPS：
+
+```bash
+# 本机（客户端与服务端抢核，数字偏保守）
+./bin/http_echo 8083 &
+./tests/bench.sh 20 50 100
+
+# 跨设备：远端先启动 ./bin/http_echo 8083，本地只跑客户端
+./tests/bench.sh 192.168.1.100 20 50 100
+```
+
+判据：两边同时看 `mpstat -P ALL 1` 与 `pidstat -t -p $(pgrep -f http_echo) 1`。**服务端核接近饱和、客户端远未饱和**时数字才可信；反之是客户端机上限，作废。
+
+### 7.6 HTTP 容量拐点
+
+```bash
+./tests/bench.sh 10:100:10              # 10、20 … 100 各跑一轮
+```
+
+判据：连接数增加而 QPS 不再上升，即为容量上限；饱和速率下延迟偏大是排队所致，属正常，不作为延迟指标。
+
+---
+
+## 8. 排障
 
 - **端口占用**：`ss -ltnp | grep 808` 查占用；换端口时服务端与客户端要一致。
 - **找不到 protocol.hpp**：编译命令漏了 `-I include`，用 `./build.sh` 即可。
