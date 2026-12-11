@@ -7,13 +7,18 @@
 # 注意：饱和时延迟会因排队而变大，重点看 QPS；要测低延迟下的可用 QPS，
 # 另用 docs/TESTING.md 第 4.2 节的恒定 -R 方法。
 #
-# 用法: ./tests/bench.sh               （交互输入连接数）
-#       ./tests/bench.sh 20 50 100     （命令行直接给连接数，跳过交互）
-#       ./tests/bench.sh 10:100:10     （范围：从 10 到 100，步长 10）
+# 用法: ./tests/bench.sh                          （交互输入 IP 与连接数）
+#       ./tests/bench.sh 20 50 100                （本机，命令行给连接数）
+#       ./tests/bench.sh 10:100:10                （范围：从 10 到 100，步长 10）
+#       ./tests/bench.sh 192.168.1.100 20 50 100  （跨设备：首个参数为服务端 IP）
+#
+# 跨设备时脚本不启动本地服务器（服务器在远端），只跑客户端 wrk2；
+# 需保证远端已启动 bin/http_echo 且端口可达（防火墙放行）。
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+HOST="127.0.0.1"
 PORT=8083
 DURATION=6
 RATE=1000000          # 饱和速率：远超服务器能力，实际完成数即上限
@@ -21,6 +26,12 @@ WRK_DIR="$ROOT/tools/wrk2"
 WRK="$WRK_DIR/wrk"
 
 cd "$ROOT"
+
+# 第一个参数若含 . 或主机名字符且不是纯数字/范围，视为服务端 IP
+if [ $# -ge 1 ] && [[ "$1" == *.* ]] && [[ ! "$1" =~ ^[0-9]+:[0-9]+:[0-9]+$ ]]; then
+    HOST="$1"
+    shift
+fi
 
 # ---------- 依赖检查 ----------
 if [ ! -x "$WRK" ]; then
@@ -41,7 +52,9 @@ if [ $# -ge 1 ]; then
     INTERACTIVE=0
 else
     echo "压测 HTTP 回显服务器（饱和速率测吞吐上限）"
-    echo "可输入：单个数字(20)、多个(20 50 100)、范围(10:100:10)"
+    read -r -p "服务端 IP（默认 127.0.0.1，跨设备填局域网 IP）: " H_IN || true
+    [ -n "${H_IN:-}" ] && HOST="$H_IN"
+    echo "连接数格式：单个(20)、多个(20 50 100)、范围(10:100:10)"
     read -r -p "请输入连接数: " INPUT
     read -r -a ARGS <<< "$INPUT"
 fi
@@ -67,20 +80,29 @@ if [ "$INTERACTIVE" -eq 1 ]; then
     [ -n "${D_IN:-}" ] && DURATION="$D_IN"
 fi
 
-# ---------- 服务器：已占用则复用，否则自行启动并在结束时关闭 ----------
+# ---------- 服务器：本机则自动启停；跨设备则预检远端可达 ----------
 SERVER_STARTED=0
-if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
-    echo "检测到 $PORT 已有服务，复用之"
+if [ "$HOST" = "127.0.0.1" ] || [ "$HOST" = "localhost" ]; then
+    if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
+        echo "检测到本机 $PORT 已有服务，复用之"
+    else
+        echo "启动本机 bin/http_echo :$PORT ..."
+        ./bin/http_echo "$PORT" >/dev/null 2>&1 &
+        SRV_PID=$!
+        SERVER_STARTED=1
+        sleep 1
+        if ! kill -0 "$SRV_PID" 2>/dev/null; then
+            echo "错误: 服务器启动失败" >&2
+            exit 1
+        fi
+    fi
 else
-    echo "启动 bin/http_echo :$PORT ..."
-    ./bin/http_echo "$PORT" >/dev/null 2>&1 &
-    SRV_PID=$!
-    SERVER_STARTED=1
-    sleep 1
-    if ! kill -0 "$SRV_PID" 2>/dev/null; then
-        echo "错误: 服务器启动失败" >&2
+    echo "跨设备模式：压测目标 http://$HOST:$PORT/（不会启动本机服务器）"
+    if ! curl -s -m 3 "http://$HOST:$PORT/" >/dev/null 2>&1; then
+        echo "错误: 连不上 $HOST:$PORT —— 检查远端服务器是否启动、防火墙是否放行 $PORT" >&2
         exit 1
     fi
+    echo "连通性预检通过"
 fi
 cleanup() {
     if [ "$SERVER_STARTED" -eq 1 ] && [ -n "${SRV_PID:-}" ]; then
@@ -91,7 +113,7 @@ trap cleanup EXIT
 
 # ---------- 逐连接数压测 ----------
 echo ""
-echo "参数: 饱和速率 -R$RATE, 每轮 ${DURATION}s, 路径 /"
+echo "目标: http://$HOST:$PORT/   参数: 饱和速率 -R$RATE, 每轮 ${DURATION}s"
 echo "----------------------------------------------------------------------"
 printf "%-8s %-12s %-12s %-12s %-10s\n" "连接数" "QPS" "延迟p50" "延迟p99" "错误"
 echo "----------------------------------------------------------------------"
@@ -99,7 +121,7 @@ echo "----------------------------------------------------------------------"
 for c in "${COUNTS[@]}"; do
     OUT=$(cd "$WRK_DIR" && LUA_PATH="./src/?.lua;;" \
         ./wrk -t2 -c"$c" -d"${DURATION}s" -R"$RATE" --latency \
-        "http://127.0.0.1:$PORT/" 2>&1 || true)
+        "http://$HOST:$PORT/" 2>&1 || true)
 
     # wrk 输出: "26084 requests in 6.00s, 1.64MB read"
     # 所有 grep 加 || true，避免无匹配时 set -e 误退出
