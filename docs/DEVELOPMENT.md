@@ -3,14 +3,14 @@
 本文档按阶段记录**重要改动**及**为什么这样做**（要解决的问题、设计取舍、验证数据）。
 
 与 `CODEBUDDY.md` 的分工：
-- `CODEBUDDY.md`：项目现状、约定、Git 规则、阶段进度。
-- `DEVELOPMENT.md`：做了什么、为什么这么做、数据证明了什么。
+- `CODEBUDDY.md`（根目录）：项目现状、约定、Git 规则、阶段进度。
+- `docs/DEVELOPMENT.md`（本文档）：做了什么、为什么这么做、数据证明了什么。
 
 **规则**：每完成一个阶段，必须更新本文档；该文档更新与代码改动分开提交。
 
 ---
 
-## 阶段一：每连接一线程（`thread_per.cpp`）
+## 阶段一：每连接一线程（`stage1_thread_per/thread_per.cpp`）
 
 **目标**：建立可对比的基线，用最直观的模型理解「连接」与「线程」的关系。
 
@@ -35,7 +35,7 @@
 
 ---
 
-## 阶段二：非阻塞 IO + 长度前缀分帧（`nonblock_server.cpp`）
+## 阶段二：非阻塞 IO + 长度前缀分帧（`stage2_nonblock/nonblock_server.cpp`）
 
 **要解决的问题**：阶段一的线程随连接线性增长；同时理解「仅把 fd 设为非阻塞」是否足够。
 
@@ -64,7 +64,7 @@
 
 ---
 
-## 阶段三：epoll IO 多路复用（`epoll_server.cpp`）
+## 阶段三：epoll IO 多路复用（`stage3_epoll/epoll_server.cpp`）
 
 **要解决的问题**：阶段二的忙等轮询浪费 CPU。
 
@@ -104,7 +104,7 @@
 
 ---
 
-## 阶段四：事件驱动框架（`reactor_server.cpp`）
+## 阶段四：事件驱动框架（`stage4_reactor/reactor_server.cpp`）
 
 **要解决的问题**：阶段三单 Reactor 单线程，业务计算阻塞整个事件循环，多核机器只用一个核。
 
@@ -125,21 +125,21 @@
 3. **聊天协议雏形 `[4B len][2B cmd][4B seq][body]`**
    - `Dispatcher` 用 cmd→handler 注册表，未注册的 cmd 默认回显；阶段六只需注册 handler，网络框架不动。
    - 为什么注册表而非 if-else：业务增长不触碰传输层。`seq` 为阶段六异步响应匹配预留。
-   - 不在服务端做「payload 首字节猜 legacy」的兼容判断——不可靠；对比压测分别启动旧 `es`（配 `-f`）与新 `rs`（配 `-c`）。
+   - 不在服务端做「payload 首字节猜 legacy」的兼容判断——不可靠；对比压测分别启动旧 `bin/es`（配 `-f`）与新 `bin/rs`（配 `-c`）。
 
 4. **细粒度提交：每个 commit 都可编译**
    - 头文件按依赖顺序提交，用 `g++ -fsyntax-only` 逐文件验证；同一文件分多步时保留自洽类骨架，最后一步补全。19 个 commit 全部可独立编译。
 
 ### 验证数据
 
-| 指标 | 阶段三 `es`（`-f`，100 客户端 / 5 秒） | 阶段四 `rs`（`-c`，100 客户端 / 5 秒） |
+| 指标 | 阶段三 `bin/es`（`-f`，100 客户端 / 5 秒） | 阶段四 `bin/rs`（`-c`，100 客户端 / 5 秒） |
 |---|---|---|
 | 回显成功 / 失败 | 125958 / 0 | 164108 / 0 |
 | QPS | 23402 | 31508 |
 | 延迟 p50 | 3.557ms | 0.473ms |
 | 延迟 p99 | 16.225ms | 34.534ms |
 
-- 多核验证：`rs` 共 9 线程（1 主线程 + 8 IO 线程）；主线程 CPU 仅 2 jiffies，8 个 IO 线程各 136~196 jiffies——负载确实分摊到多核，而阶段三只有 1 个线程做事。
+- 多核验证：`bin/rs` 共 9 线程（1 主线程 + 8 IO 线程）；主线程 CPU 仅 2 jiffies，8 个 IO 线程各 136~196 jiffies——负载确实分摊到多核，而阶段三只有 1 个线程做事。
 - QPS 提升约 35%，p50 降低约 87%；但 **p99 反而从 16ms 升到 34ms**，怀疑与 8 线程调度抖动 / 连接分布不均有关，留待后续阶段分析。
 
 ### 遗留问题
@@ -156,7 +156,7 @@
 
 ### 1. 拆的起点：阶段三的 main 循环混了五件事
 
-`epoll_server.cpp:141-194` 的 `while(true)` 同时做了：
+`stage3_epoll/epoll_server.cpp:141-194` 的 `while(true)` 同时做了：
 
 1. `epoll_wait` 等事件；
 2. 用 `if (fd == listen_fd)` 分辨新连接还是老连接；
@@ -182,7 +182,7 @@ Channel 把「fd + 关注事件 + 就绪事件 + 读写/关闭/错误回调」�
 
 ### 3. 事件回来怎么找到 Channel：`data.ptr` 回执
 
-不是拿 fd 去查表。注册时把 **Channel 对象地址**埋进 `epoll_event.data.ptr`（`poller.hpp:44`），内核不解释这个字段，事件就绪时原样还回（`poller.hpp:64`），取出来直接就是 `Channel*`。
+不是拿 fd 去查表。注册时把 **Channel 对象地址**埋进 `epoll_event.data.ptr`（`stage4_reactor/poller.hpp:44`），内核不解释这个字段，事件就绪时原样还回（`stage4_reactor/poller.hpp:64`），取出来直接就是 `Channel*`。
 
 - `fd` 是给内核的：告诉它监听谁、监听什么事件。
 - `data.ptr` 是给自己的：**回执**，用来还原出对象。
@@ -194,8 +194,8 @@ Channel 把「fd + 关注事件 + 就绪事件 + 读写/关闭/错误回调」�
 若 EventLoop 里直接写 `epoll_wait`、遍历 `epoll_event`、转 `data.ptr`，它就和 epoll 绑死了。抽出 Poller 后，EventLoop 只看到 `poller_.poll(-1, &activeChannels_)`，完全不知道底层是 epoll、poll 还是 kqueue。
 
 - **可替换**：换 IO 多路复用实现只改 Poller 一个文件，上层不动。
-- **脏活集中**：把内核裸事件翻译成 `Channel*` 列表（`poller.hpp:60-67`）只做一次，EventLoop 拿到的是干净的业务对象。
-- **状态集中**：`fd→Channel` 映射（`poller.hpp:37`）、ADD/MOD/DEL 判断（`poller.hpp:40-53`）都在一处，防止重复注册。
+- **脏活集中**：把内核裸事件翻译成 `Channel*` 列表（`stage4_reactor/poller.hpp:60-67`）只做一次，EventLoop 拿到的是干净的业务对象。
+- **状态集中**：`fd→Channel` 映射（`stage4_reactor/poller.hpp:37`）、ADD/MOD/DEL 判断（`stage4_reactor/poller.hpp:40-53`）都在一处，防止重复注册。
 
 类比：**Poller 是翻译官，EventLoop 是调度员**。调度员不懂 `epoll_event` 这门外语，翻译官把它翻成调度员能懂的名单。
 
@@ -213,19 +213,19 @@ Channel 把「fd + 关注事件 + 就绪事件 + 读写/关闭/错误回调」�
 
 **解法**：把「唤醒」本身也变成一个 fd 事件。
 
-1. 构造 EventLoop 时创建 eventfd（`eventloop.hpp:36`），包装成 `wakeupChannel_` 并注册进自己的 Poller（`:37-41`）。
-2. 别的线程调 `queueInLoop` 投递任务：入队后 `wakeup()` 往 eventfd 写 8 字节（`:79-85`、`:116-120`），它立刻变为可读。
-3. `epoll_wait` 被唤醒返回，Poller 按正常流程发现 wakeupChannel 就绪，`handleWakeup()` 把 eventfd 读空（`:122-126`）。
-4. 循环末尾 `doPendingTasks()` 执行队列中的任务（`:128-136`）。
+1. 构造 EventLoop 时创建 eventfd（`stage4_reactor/eventloop.hpp:36`），包装成 `wakeupChannel_` 并注册进自己的 Poller（`stage4_reactor/eventloop.hpp:37-41`）。
+2. 别的线程调 `queueInLoop` 投递任务：入队后 `wakeup()` 往 eventfd 写 8 字节（`stage4_reactor/eventloop.hpp:79-85`、`stage4_reactor/eventloop.hpp:116-120`），它立刻变为可读。
+3. `epoll_wait` 被唤醒返回，Poller 按正常流程发现 wakeupChannel 就绪，`handleWakeup()` 把 eventfd 读空（`stage4_reactor/eventloop.hpp:122-126`）。
+4. 循环末尾 `doPendingTasks()` 执行队列中的任务（`stage4_reactor/eventloop.hpp:128-136`）。
 
 **关键洞察**：跨线程任务和普通 fd 事件走**完全相同的路径**——都是 Channel 就绪 → `handleEvent()` → 回调。事件循环不需要为「别人递来的任务」写任何特殊分支，一句 `for (ch : activeChannels_) ch->handleEvent()` 通吃。这正是它能保持简单的原因。
 
 两个细节：
 
-- **`runInLoop` 双路径**（`:71-77`）：同线程直接执行，不入队不唤醒（最快路径）；跨线程才入队 + 唤醒。
-- **`doPendingTasks` 先 swap 再执行**（`:128-136`）：若持锁执行回调，回调里再调 `queueInLoop`（加同一把锁）会死锁；swap 出队列后锁外执行，既避免死锁又缩短临界区。
+- **`runInLoop` 双路径**（`stage4_reactor/eventloop.hpp:71-77`）：同线程直接执行，不入队不唤醒（最快路径）；跨线程才入队 + 唤醒。
+- **`doPendingTasks` 先 swap 再执行**（`stage4_reactor/eventloop.hpp:128-136`）：若持锁执行回调，回调里再调 `queueInLoop`（加同一把锁）会死锁；swap 出队列后锁外执行，既避免死锁又缩短临界区。
 
-`Stop()` 也依赖这个机制：设 `running_=false` 后写一下 eventfd，把阻塞的循环叫醒去检查标志（`:111-114`）。
+`Stop()` 也依赖这个机制：设 `running_=false` 后写一下 eventfd，把阻塞的循环叫醒去检查标志（`stage4_reactor/eventloop.hpp:111-114`）。
 
 **为什么用 eventfd 而非 pipe**：eventfd 只有一个 fd、8 字节计数，pipe 要两个 fd 且要读空；eventfd 更轻量。
 
@@ -262,8 +262,8 @@ Channel 把「fd + 关注事件 + 就绪事件 + 读写/关闭/错误回调」�
 
 | 抽象 | 一句话作用 | 实例数量与位置 |
 |---|---|---|
-| **Channel** | 把「一个 fd + 关注事件 + 就绪事件 + 回调」打包成自带说明书的对象 | 3 类：`listenChannel_`（`acceptor.hpp:56`）、每连接 `channel_`（`tcp_connection.hpp:66`）、`wakeupChannel_`（`eventloop.hpp:37`） |
-| **Poller** | 封装 epoll：登记 fd、报告谁就绪、把裸事件翻译成 Channel | 每个 EventLoop 一个（`eventloop.hpp:93`） |
+| **Channel** | 把「一个 fd + 关注事件 + 就绪事件 + 回调」打包成自带说明书的对象 | 3 类：`listenChannel_`（`stage4_reactor/acceptor.hpp:56`）、每连接 `channel_`（`stage4_reactor/tcp_connection.hpp:66`）、`wakeupChannel_`（`stage4_reactor/eventloop.hpp:37`） |
+| **Poller** | 封装 epoll：登记 fd、报告谁就绪、把裸事件翻译成 Channel | 每个 EventLoop 一个（`stage4_reactor/eventloop.hpp:93`） |
 | **EventLoop** | 阻塞等事件 + 逐个喊号 + 跨线程任务投递 | 1 主 + 8 从 |
 
 ### 两个时刻
@@ -295,14 +295,14 @@ Channel 把「fd + 关注事件 + 就绪事件 + 读写/关闭/错误回调」�
 
 | 想找什么 | 去哪里 |
 |---|---|
-| Channel 定义与事件分发 | `channel.hpp:15` / `:50` |
-| Poller 定义、登记、等待 | `poller.hpp:20` / `:40` / `:60` |
-| 事件循环主流程 | `eventloop.hpp:138` |
-| eventfd 唤醒与任务队列 | `eventloop.hpp:116-136` |
-| 连接对象与收发解帧 | `tcp_connection.hpp:28` / `:97` / `:151` |
-| 主线程分发连接 | `reactor_server.cpp:89` |
-| 协议编解码与 Dispatcher | `protocol.hpp` |
-| 压测客户端三种模式 | `client_stress.cpp`（无选项 / `-f` / `-c`） |
+| Channel 定义与事件分发 | `stage4_reactor/channel.hpp:15` / `stage4_reactor/channel.hpp:50` |
+| Poller 定义、登记、等待 | `stage4_reactor/poller.hpp:20` / `stage4_reactor/poller.hpp:40` / `stage4_reactor/poller.hpp:60` |
+| 事件循环主流程 | `stage4_reactor/eventloop.hpp:138` |
+| eventfd 唤醒与任务队列 | `stage4_reactor/eventloop.hpp:116-136` |
+| 连接对象与收发解帧 | `stage4_reactor/tcp_connection.hpp:28` / `stage4_reactor/tcp_connection.hpp:97` / `stage4_reactor/tcp_connection.hpp:151` |
+| 主线程分发连接 | `stage4_reactor/reactor_server.cpp:89` |
+| 协议编解码与 Dispatcher | `include/protocol.hpp` |
+| 压测客户端三种模式 | `tests/client_stress.cpp`（无选项 / `-f` / `-c`） |
 
 ### 一句话记住
 
@@ -312,6 +312,6 @@ Channel 把「fd + 关注事件 + 就绪事件 + 读写/关闭/错误回调」�
 
 ## 通用经验（跨阶段）
 
-- **对比数据必须可复现**：每个阶段都用同一个 `client_stress.cpp` 压测，保证结论可比。
+- **对比数据必须可复现**：每个阶段都用同一个 `tests/client_stress.cpp` 压测，保证结论可比。
 - **CPU 使用率要分辨口径**：`/proc/<pid>/stat` 的 jiffy 分辨率约 10ms，1 秒窗口的最小刻度约 1%；空闲服务器显示 0.00% 是正常的。
 - **线程开销看 `Threads` 和 `VmSize`，不要只看 RSS**：每线程约 8MB 是虚拟地址预留，RSS 只统计实际触碰的页，会低估「每连接一线程」的成本。
