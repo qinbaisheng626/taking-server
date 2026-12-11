@@ -8,15 +8,15 @@
 ## 1. 环境前提与编译
 
 - Linux，装了 `g++`（支持 C++11）与 `pthread`。
-- 端口空闲（阶段一 8080、阶段二 8081、阶段三/四默认 8082）。
+- 端口空闲（阶段一 8080、阶段二 8081、阶段三/四默认 8082、HTTP 回显 8083）。
 - 从项目根目录执行一键编译：
 
 ```bash
 ./build.sh
 ```
 
-产物统一落在 `bin/`：`tp` `nbs` `es` `rs` `cs`。
-`build.sh` 封装了下列 5 条命令（单独重编某个阶段时可直接用）：
+产物统一落在 `bin/`：`tp` `nbs` `es` `rs` `cs` `http_echo`。
+`build.sh` 封装了下列 6 条命令（单独重编某个阶段时可直接用）：
 
 ```bash
 g++ stage1_thread_per/thread_per.cpp -o bin/tp -std=c++11 -lpthread
@@ -24,6 +24,7 @@ g++ stage2_nonblock/nonblock_server.cpp -o bin/nbs -std=c++11 -lpthread
 g++ stage3_epoll/epoll_server.cpp -o bin/es -std=c++11 -lpthread
 g++ stage4_reactor/reactor_server.cpp -o bin/rs -std=c++11 -lpthread -I include
 g++ tests/client_stress.cpp -o bin/cs -std=c++11 -lpthread -I include
+g++ tests/http_echo_server.cpp -o bin/http_echo -std=c++11 -lpthread -I stage4_reactor
 ```
 
 > `-I include` 不能省：阶段四的 `reactor_server.cpp` 经 `tcp_connection.hpp`、
@@ -70,9 +71,63 @@ g++ tests/client_stress.cpp -o bin/cs -std=c++11 -lpthread -I include
 
 ---
 
-## 4. 单机压测的局限与跨机方案（重要）
+## 4. 用 wrk2 压 HTTP 服务器（工业级工具）
 
-### 4.1 为什么单机数据会失真
+不想用自写的 `cs` 时，可以用 wrk2。但 wrk2 只说 HTTP，所以项目提供了一个**并存**的 HTTP 回显服务器 `bin/http_echo`，复用阶段四的 reactor 框架，不改二进制协议服务器。
+
+### 4.1 编译 wrk2
+
+```bash
+sudo apt-get install -y libssl-dev            # wrk2 自带 LuaJIT，无需系统 luajit
+mkdir -p tools && git clone https://github.com/giltene/wrk2.git tools/wrk2
+cd tools/wrk2 && make -j2
+./wrk --help | head                           # 冒烟验证
+```
+
+**两个已踩过的坑**（实测）：
+1. **新版 binutils 下字节码损坏**：`make` 末尾若出现 `string table [3] is corrupt`，链接出的 wrk 加载嵌入的 Lua 字节码会 `PANIC: unprotected error in call to Lua API`。绕过方法：从 `tools/wrk2` 目录运行时指定 `LUA_PATH="./src/?.lua;;"`，让 `require "wrk"` 从源文件加载而非嵌入字节码。注意**必须在该目录下运行**（相对路径）。
+2. **wrk2 强制 `-R`**：与 wrk 不同，wrk2 必须给恒定速率 `-R`（这是它修正 coordinated omission 的设计），不能全速乱跑；想看吞吐上限就给足够大的 `-R`。
+
+### 4.2 启动 HTTP 服务器与压测
+
+```bash
+./bin/http_echo 8083 &                        # GET / 返回 "ok"；GET /<n> 返回 n 字节
+cd tools/wrk2
+LUA_PATH="./src/?.lua;;" ./wrk -t2 -c40 -d8s -R3000 --latency http://127.0.0.1:8083/
+LUA_PATH="./src/?.lua;;" ./wrk -t2 -c40 -d8s -R3000 --latency http://127.0.0.1:8083/4096
+```
+
+- `-t` 线程数（≤ 物理核，取 2~4）、`-c` 连接数、`-d` 时长、`-R` **全局总**请求速率、`--latency` 打印延迟分布。
+- `/` vs `/4096` 用相同 `-R`，可对比不同 body 大小下文本协议的开销。
+- 选 `-R` 要略低于服务器实际吞吐：设太高（如 `-R20000` 但服务器只能 ~4600 rps）会导致请求排队、延迟线性涨到秒级——这是 wrk2 的预期行为，不是 bug。
+
+### 4.3 实测数据与意义
+
+同机、无绑核、`-R3000`（服务端吞吐 ≈ 2800 rps）：
+
+| 路径 | p50 | p90 | p99 | 备注 |
+|---|---|---|---|---|
+| `/` | 9.6ms | 18.4ms | 34.6ms | 固定小 body |
+| `/` 绑核后 | 9.1ms | 17.1ms | 32.7ms | 服务端绑 0-7、wrk 绑 8-15，p99 略降 |
+
+p99 ≈ 33ms 与 `cs` 测二进制协议的 34.5ms 相当，说明**这个长尾更可能来自事件驱动框架/调度，而不是 `cs` 的全局 mutex 污染测量**——这是用独立工具交叉验证得到的结论（修正了"cs mutex 可能是元凶"的最初怀疑）。
+
+### 4.4 压测中发现的 UAF（已修复）
+
+wrk2 高并发刚接上时，服务器出现段错误。ASan（`-O2 -fsanitize=address`）定位到：
+
+```
+ERROR: AddressSanitizer: heap-use-after-free in Channel::handleEvent() channel.hpp:62
+freed by: HttpConnection::~HttpConnection() → delete channel_
+```
+
+根因：`EPOLLIN|EPOLLOUT` 同时就绪时，读回调内的 `handleClose()` 同步 remove 并析构了 Channel，但 `Channel::handleEvent()` 返回后仍访问 `writeCallback_`（`channel.hpp:62`）→ UAF。curl 单请求不触发，wrk2 高并发必现。修复：把关闭 `queueInLoop` 延迟到下次迭代并捕获 self 保活（见 commit `538ba75`）。**这是阶段四框架的共性问题，TcpConnection 同样中招**——也解释了之前 `rs` 服务器的段错误，但该问题尚未在二进制协议服务器上修复。
+
+---
+
+## 5. 单机压测的局限与跨机方案（重要）
+
+### 5.1 为什么单机数据会失真
 
 `cs` 用 N 个线程模拟 N 个客户端，和服务器在同一台机器上跑，会**争抢 CPU、缓存和内存带宽**。如果客户端线程先把 CPU 跑满，你测到的「服务器 QPS 只有这么多」其实是**压测机上限**，不是服务器能力。失真来源按影响排序：
 
@@ -83,7 +138,7 @@ g++ tests/client_stress.cpp -o bin/cs -std=c++11 -lpthread -I include
 5. **SMT 兄弟核**：绑到同一物理核的两个超线程等于没分开。
 6. **端口/TIME_WAIT 耗尽**：短连接压测时客户端端口先耗尽，看起来像服务端撑不住。
 
-### 4.2 根本解法：跨机器跑
+### 5.2 根本解法：跨机器跑
 
 `cs` 已支持传服务端 IP，且 PID 可选（不传即不监控同机进程）。把客户端放到**另一台机器**上跑：
 
@@ -94,7 +149,7 @@ g++ tests/client_stress.cpp -o bin/cs -std=c++11 -lpthread -I include
 
 两台机器物理分离后，数据才能归因于服务器。需要更大压力时**加客户端机器**，而不是把单机线程数开到离谱。
 
-### 4.3 单机条件有限时的缓解措施
+### 5.3 单机条件有限时的缓解措施
 
 ```bash
 # 1) 用 lscpu -a -e 先看拓扑，间隔绑核（避开超线程兄弟核）
@@ -117,7 +172,7 @@ cat /proc/interrupts      # IRQ 增量是否集中在 housekeeping 核
 **服务端业务核接近饱和、客户端机 CPU 远未饱和**，数字才可信；反之作废。
 每次改动只动一个变量，重复 3~5 次取中位数或切尾均值。
 
-### 4.4 专业工具的正确定位
+### 5.4 专业工具的正确定位
 
 常用网络性能工具，以及它们**能不能压本项目这个自定义协议服务器**：
 
@@ -126,9 +181,9 @@ cat /proc/interrupts      # IRQ 增量是否集中在 housekeeping 核
 | `sockperf pp --tcp` | socket 层 RTT 与 p99/p99.9，计时精度最高 | 不能——用它自己的私有报文，只能压 sockperf 自己的 server |
 | `netperf TCP_RR` | 请求/响应事务率，加 `-j` 出百分位 | 不能——测的是 netserver/协议栈基线 |
 | `iperf3` | 链路带宽、重传 | 不能——只灌流，不认识业务响应 |
-| `wrk` | HTTP QPS/延迟 | 不能——除非被测服务说 HTTP |
+| `wrk2` | HTTP QPS/延迟（修正 coordinated omission） | 不能直接压二进制协议服务器，但可压本项目并存的 `bin/http_echo`（见第 4 节） |
 
-**结论**：这些工具用各自私有报文，压不了自定义协议服务器；它们的作用是**先排除网络瓶颈、建立协议栈基线**，确认问题不在网络层。业务服务器必须用与协议一致的 `cs` 来压——工具再专业，报文语义对不上就没意义。
+**结论**：这些工具用各自私有报文，压不了自定义 `[len][cmd][seq][body]` 协议服务器；它们的作用是**先排除网络瓶颈、建立协议栈基线**。要压业务二进制协议服务器必须用它协议一致的 `cs`；要用 wrk2 这类 HTTP 工具，则用项目提供的 `bin/http_echo` HTTP 接口——同一套 reactor 框架，两种协议入口，可交叉对比。
 
 参考基线命令（仅用于排除网络瓶颈，结果不是本服务器性能）：
 
@@ -143,7 +198,7 @@ netperf -H <server_ip> -t TCP_RR -l 30 -T 6,2 -j -- -o P50_LATENCY,P99_LATENCY,T
 
 ---
 
-## 5. 结果解读与待查问题
+## 6. 结果解读与待查问题
 
 历史对比（100 客户端 / 5 秒，数据见 DEVELOPMENT.md 阶段四）：
 
@@ -159,7 +214,7 @@ netperf -H <server_ip> -t TCP_RR -l 30 -T 6,2 -j -- -o P50_LATENCY,P99_LATENCY,T
 
 ---
 
-## 6. 排障
+## 7. 排障
 
 - **端口占用**：`ss -ltnp | grep 808` 查占用；换端口时服务端与客户端要一致。
 - **找不到 protocol.hpp**：编译命令漏了 `-I include`，用 `./build.sh` 即可。
