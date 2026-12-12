@@ -1,0 +1,3 @@
+[submodule "tools/wrk2"]
+	path = tools/wrk2
+	url = https://github.com/giltene/wrk2.git
