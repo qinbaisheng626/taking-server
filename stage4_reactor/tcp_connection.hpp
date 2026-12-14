@@ -60,6 +60,7 @@ private:
     std::string outBuf_;
     MessageCallback messageCallback_;
     CloseCallback closeCallback_;
+    bool closing_ = false;   // 关闭只调度一次：延迟关闭排队期间可能多次触发
 };
 
 inline TcpConnection::TcpConnection(EventLoop* loop, int fd)
