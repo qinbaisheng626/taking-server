@@ -345,7 +345,9 @@ wrk2 高并发刚接上时服务器段错误。ASan（`-O2 -fsanitize=address`�
 
 修复：关闭动作 `queueInLoop` 延迟到下次迭代并捕获 self 保活（commit `538ba75`）。
 
-**重要**：这是**阶段四框架的共性问题**，`TcpConnection` 同样中招——也解释了之前 `rs` 服务器的段错误。目前只在 HTTP 连接类修复，二进制协议服务器（`rs`）的同源 bug 仍处于待修状态。
+**重要**：这是**阶段四框架的共性问题**，`TcpConnection` 同样中招——也解释了之前 `rs` 服务器的段错误。现按同一方案修复：commit `f52231b` 加 `closing_` 防重入标志（延迟排队期间 EPOLLIN/EPOLLOUT/HUP 可能多次触发关闭，防止重复 remove 与重复回调），commit `3b28c70` 把 `handleClose` 改为 `queueInLoop` 延迟并捕获 self 保活——让 `Channel::handleEvent` 安全返回后才真正关闭。至此 `rs`（二进制协议）与 `http_echo`（HTTP）两个连接类关闭语义一致。
+
+验证：`bin/rs_asan` + `cs -c -b 300 127.0.0.1 8082 12` → 23 万次回显 0 失败、ASan 无任何报错，修复前该时序必现段错误。
 
 ---
 
