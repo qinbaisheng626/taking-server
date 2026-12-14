@@ -57,9 +57,13 @@ private:
 };
 
 inline void Server::startIoThreads() {
+    // IO 线程数取核心数的 2 倍：IO 线程阻塞在 epoll_wait，几乎不占 CPU，
+    // 多开一些可让某线程偶发阻塞（如页错误、调度延迟）时不影响整体吞吐；
+    // 但线程过多会增加上下文切换与每线程栈内存，故设 64 上限。
     size_t n = std::thread::hardware_concurrency();
     if (n == 0) n = 4;
-    if (n > 8) n = 8;
+    n *= 2;
+    if (n > 64) n = 64;
 
     std::mutex mu;
     std::condition_variable cv;
