@@ -9,6 +9,9 @@
 //   accept 得到的 fd 轮询分配给 IO loop，连接生命周期内固定在一个线程，
 //   因此连接状态无需加锁。
 
+#include <pthread.h>
+#include <sched.h>
+
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +26,16 @@
 #include "eventloop.hpp"
 #include "protocol.hpp"
 #include "tcp_connection.hpp"
+
+// 把当前线程绑定到指定核：Linux 调度器不会自动把多个 IO 线程均匀铺开，
+// 实测 8 个线程会挤在少数几个核上。绑核后线程固定，避免扎堆和迁移导致
+// 的缓存失效。线程数是核数的 2 倍，故每核分到 2 个线程（i % ncores）。
+static void bindCurrentThreadToCore(int core) {
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(core, &cpuset);
+    pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
+}
 
 class Server {
 public:
