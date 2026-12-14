@@ -108,10 +108,19 @@ inline void TcpConnection::send(const std::string& wire) {
     });
 }
 
+// 关闭必须延迟到下一次 loop 迭代：Channel::handleEvent 在 readCallback
+// 返回后还会访问 writeCallback_，若在此同步 remove/析构，Channel 被 delete
+// 而 handleEvent 仍在用，造成 UAF（HTTP 版已被 ASan 证实，同源 bug）。
+// queueInLoop 捕获 self 保活，等 handleEvent 安全返回后才真正关闭。
 inline void TcpConnection::handleClose() {
     loop_->assertInLoopThread();
-    channel_->remove();
-    if (closeCallback_) closeCallback_(shared_from_this());
+    if (closing_) return;
+    closing_ = true;
+    auto self = shared_from_this();
+    loop_->queueInLoop([this, self]() {
+        channel_->remove();
+        if (closeCallback_) closeCallback_(self);
+    });
 }
 
 // 读到 EAGAIN 为止；攒入 inBuf 后按 [4B len][cmd][seq][body] 解帧。
