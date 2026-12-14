@@ -48,7 +48,11 @@ public:
             perror("bind");
             exit(1);
         }
-        if (::listen(listenFd_, 128) < 0) {
+        // backlog 从 128 提到系统上限：瞬时大量建连时，128 的完成队列
+        // 会被迅速填满，多余连接的 SYN-ACK 反复重传、迟迟入不了 ESTABLISHED，
+        // 客户端 EPOLLOUT 永远不来。accept 单线程循环到 EAGAIN 足够快，
+        // 瓶颈是队列容量而非线程数。
+        if (::listen(listenFd_, SOMAXCONN) < 0) {
             perror("listen");
             exit(1);
         }
