@@ -74,11 +74,33 @@ static bool popMessage(Conn& c, chatproto::Message* out) {
     return false;
 }
 
+static void printHelp(const char* prog) {
+    printf("用法: %s <连接数> <服务端IP> <端口> <持续秒数> [间隔ms=200]\n", prog);
+    printf("\n参数:\n");
+    printf("  连接数     同时保持的长连接条数\n");
+    printf("  服务端IP   跨设备压测时填服务端的局域网 IP\n");
+    printf("  端口       服务端端口，rs 默认 8082\n");
+    printf("  持续秒数   压测时长\n");
+    printf("  间隔ms     每条连接多久发一次请求（默认200），越大越像真实聊天的空闲连接\n");
+    printf("\n示例:\n");
+    printf("  %s 1000 127.0.0.1 8082 10              # 本机1000连接\n", prog);
+    printf("  %s 10000 192.168.1.100 8082 30 2000    # 跨设备1万连接，每2秒一次\n", prog);
+    printf("\n输出:\n");
+    printf("  连接成功/失败 = 能同时挂住多少条连接（容量）\n");
+    printf("  请求成功/失败 = 连接存活率\n");
+    printf("  延迟 p99      = 长尾卡顿，只看它\n");
+    printf("\n不带参数或参数不足时也会显示本帮助；运行时用 -h 可随时查看。\n");
+}
+
 int main(int argc, char* argv[]) {
+    // 打印用法：-h / --help，或参数不足时
+    if (argc > 1 && (strcmp(argv[1], "-h") == 0 ||
+                     strcmp(argv[1], "--help") == 0)) {
+        printHelp(argv[0]);
+        return 0;
+    }
     if (argc < 5) {
-        fprintf(stderr,
-            "用法: %s <连接数> <服务端IP> <端口> <持续秒数> [间隔ms=200]\n"
-            "示例: %s 1000 127.0.0.1 8082 10\n", argv[0], argv[0]);
+        printHelp(argv[0]);
         return 1;
     }
     int nconn = atoi(argv[1]);
