@@ -73,9 +73,9 @@ inline void Server::startIoThreads() {
     // IO 线程数取核心数的 2 倍：IO 线程阻塞在 epoll_wait，几乎不占 CPU，
     // 多开一些可让某线程偶发阻塞（如页错误、调度延迟）时不影响整体吞吐；
     // 但线程过多会增加上下文切换与每线程栈内存，故设 64 上限。
-    size_t n = std::thread::hardware_concurrency();
-    if (n == 0) n = 4;
-    n *= 2;
+    size_t ncores = std::thread::hardware_concurrency();
+    if (ncores == 0) ncores = 4;
+    size_t n = ncores * 2;
     if (n > 64) n = 64;
 
     std::mutex mu;
@@ -84,6 +84,8 @@ inline void Server::startIoThreads() {
 
     for (size_t i = 0; i < n; ++i) {
         threads_.emplace_back([&, i]() {
+            // 绑核必须在线程刚启动、构造 EventLoop 之前完成
+            bindCurrentThreadToCore(static_cast<int>(i % ncores));
             std::unique_ptr<EventLoop> loop(new EventLoop());  // 本线程构造
             EventLoop* p = loop.get();
             {
